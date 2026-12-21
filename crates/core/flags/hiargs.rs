@@ -8,6 +8,8 @@ use std::{
 };
 
 use anyhow::Context;
+#[cfg(feature = "pcre2")]
+use ripgrep::{BoundaryMode, CaseMode};
 
 use {
     bstr::{BString, ByteSlice, io::BufReadExt},
@@ -16,11 +18,10 @@ use {
 
 use crate::{
     flags::lowargs::{
-        BinaryMode, BoundaryMode, BufferMode, CaseMode, ColorChoice,
-        ContextMode, ContextSeparator, EncodingMode, EngineChoice,
-        FieldContextSeparator, FieldMatchSeparator, InputSource, LowArgs,
-        MmapMode, Mode, PatternSource, SearchMode, SortMode, SortModeKind,
-        TypeChange,
+        BinaryMode, BufferMode, ColorChoice, ContextMode, ContextSeparator,
+        EncodingMode, EngineChoice, FieldContextSeparator,
+        FieldMatchSeparator, InputSource, LowArgs, MmapMode, Mode,
+        PatternSource, SearchMode, SortMode, SortModeKind, TypeChange,
     },
     haystack::{Haystack, HaystackBuilder},
     search::{PatternMatcher, Printer, SearchWorker, SearchWorkerBuilder},
@@ -37,56 +38,36 @@ use crate::{
 /// level arguments aren't created until parsing has completely finished.
 #[derive(Debug)]
 pub(crate) struct HiArgs {
+    walk: ripgrep::WalkConfig,
+    search: ripgrep::SearchConfig,
     binary: BinaryDetection,
-    boundary: Option<BoundaryMode>,
     buffer: BufferMode,
     byte_offset: bool,
-    case: CaseMode,
     color: ColorChoice,
     colors: grep::printer::ColorSpecs,
     column: bool,
     context: ContextMode,
     context_separator: ContextSeparator,
-    crlf: bool,
     cwd: PathBuf,
-    dfa_size_limit: Option<usize>,
     encoding: EncodingMode,
     engine: EngineChoice,
     field_context_separator: FieldContextSeparator,
     field_match_separator: FieldMatchSeparator,
     file_separator: Option<Vec<u8>>,
-    fixed_strings: bool,
-    follow: bool,
     globs: ignore::overrides::Override,
     heading: bool,
-    hidden: bool,
     hyperlink_config: grep::printer::HyperlinkConfig,
-    ignore_file_case_insensitive: bool,
     ignore_file: Vec<PathBuf>,
     include_zero: bool,
-    invert_match: bool,
     is_terminal_stdout: bool,
     line_number: bool,
     max_bytes: Option<u64>,
     max_columns: Option<u64>,
     max_columns_preview: bool,
     max_count: Option<u64>,
-    max_depth: Option<usize>,
-    max_filesize: Option<u64>,
     mmap_choice: grep::searcher::MmapChoice,
     mode: Mode,
-    multiline: bool,
-    multiline_dotall: bool,
-    no_ignore_dot: bool,
-    no_ignore_exclude: bool,
     no_ignore_files: bool,
-    no_ignore_global: bool,
-    no_ignore_parent: bool,
-    no_ignore_vcs: bool,
-    no_require_git: bool,
-    no_unicode: bool,
-    null_data: bool,
-    one_file_system: bool,
     only_matching: bool,
     path_separator: Option<u8>,
     paths: Paths,
@@ -96,12 +77,10 @@ pub(crate) struct HiArgs {
     pre_globs: ignore::overrides::Override,
     quiet: bool,
     quit_after_match: bool,
-    regex_size_limit: Option<usize>,
     replace: Option<BString>,
     search_zip: bool,
     sort: Option<SortMode>,
     stats: Option<grep::printer::Stats>,
-    stop_on_nonmatch: bool,
     threads: usize,
     trim: bool,
     types: ignore::types::Types,
@@ -266,57 +245,69 @@ impl HiArgs {
         };
 
         Ok(HiArgs {
+            walk: ripgrep::WalkConfig {
+                max_depth: low.max_depth,
+                max_filesize: low.max_filesize,
+                follow: low.follow,
+                one_file_system: low.one_file_system,
+                hidden: low.hidden,
+                no_ignore_parent: low.no_ignore_parent,
+                no_ignore_dot: low.no_ignore_dot,
+                no_ignore_vcs: low.no_ignore_vcs,
+                no_ignore_global: low.no_ignore_global,
+                no_ignore_exclude: low.no_ignore_exclude,
+                no_require_git: low.no_require_git,
+                ignore_file_case_insensitive: low.ignore_file_case_insensitive,
+            },
+            search: ripgrep::SearchConfig {
+                case: low.case,
+                boundary: low.boundary,
+                fixed_strings: low.fixed_strings,
+                multiline: low.multiline,
+                multiline_dotall: low.multiline_dotall,
+                line_terminator: if low.crlf {
+                    grep::matcher::LineTerminator::crlf()
+                } else if low.null_data {
+                    grep::matcher::LineTerminator::byte(b'\x00')
+                } else {
+                    grep::matcher::LineTerminator::default()
+                },
+                no_unicode: low.no_unicode,
+                ban_nul: !binary.is_none(),
+                regex_size_limit: low.regex_size_limit,
+                dfa_size_limit: low.dfa_size_limit,
+                invert_match: low.invert_match,
+                stop_on_nonmatch: low.stop_on_nonmatch,
+            },
             mode: low.mode,
             patterns,
             paths,
             binary,
-            boundary: low.boundary,
             buffer: low.buffer,
             byte_offset: low.byte_offset,
-            case: low.case,
             color,
             colors,
             column,
             context: low.context,
             context_separator: low.context_separator,
-            crlf: low.crlf,
             cwd: state.cwd,
-            dfa_size_limit: low.dfa_size_limit,
             encoding: low.encoding,
             engine: low.engine,
             field_context_separator: low.field_context_separator,
             field_match_separator: low.field_match_separator,
             file_separator,
-            fixed_strings: low.fixed_strings,
-            follow: low.follow,
             heading,
-            hidden: low.hidden,
             hyperlink_config,
             ignore_file: low.ignore_file,
-            ignore_file_case_insensitive: low.ignore_file_case_insensitive,
             include_zero: low.include_zero,
-            invert_match: low.invert_match,
             is_terminal_stdout: state.is_terminal_stdout,
             line_number,
             max_bytes: low.max_bytes,
             max_columns: low.max_columns,
             max_columns_preview: low.max_columns_preview,
             max_count: low.max_count,
-            max_depth: low.max_depth,
-            max_filesize: low.max_filesize,
             mmap_choice,
-            multiline: low.multiline,
-            multiline_dotall: low.multiline_dotall,
-            no_ignore_dot: low.no_ignore_dot,
-            no_ignore_exclude: low.no_ignore_exclude,
             no_ignore_files: low.no_ignore_files,
-            no_ignore_global: low.no_ignore_global,
-            no_ignore_parent: low.no_ignore_parent,
-            no_ignore_vcs: low.no_ignore_vcs,
-            no_require_git: low.no_require_git,
-            no_unicode: low.no_unicode,
-            null_data: low.null_data,
-            one_file_system: low.one_file_system,
             only_matching: low.only_matching,
             globs,
             path_separator: low.path_separator,
@@ -325,12 +316,10 @@ impl HiArgs {
             pre_globs,
             quiet: low.quiet,
             quit_after_match,
-            regex_size_limit: low.regex_size_limit,
             replace: low.replace,
             search_zip: low.search_zip,
             sort: low.sort,
             stats,
-            stop_on_nonmatch: low.stop_on_nonmatch,
             threads,
             trim: low.trim,
             types,
@@ -430,13 +419,13 @@ impl HiArgs {
         #[cfg(feature = "pcre2")]
         {
             let mut builder = grep::pcre2::RegexMatcherBuilder::new();
-            builder.multi_line(true).fixed_strings(self.fixed_strings);
-            match self.case {
+            builder.multi_line(true).fixed_strings(self.search.fixed_strings);
+            match self.search.case {
                 CaseMode::Sensitive => builder.caseless(false),
                 CaseMode::Insensitive => builder.caseless(true),
                 CaseMode::Smart => builder.case_smart(true),
             };
-            if let Some(ref boundary) = self.boundary {
+            if let Some(ref boundary) = self.search.boundary {
                 match *boundary {
                     BoundaryMode::Line => builder.whole_line(true),
                     BoundaryMode::Word => builder.word(true),
@@ -452,13 +441,13 @@ impl HiArgs {
                     // 10MB.
                     .max_jit_stack_size(Some(10 * (1 << 20)));
             }
-            if !self.no_unicode {
+            if !self.search.no_unicode {
                 builder.utf(true).ucp(true);
             }
-            if self.multiline {
-                builder.dotall(self.multiline_dotall);
+            if self.search.multiline {
+                builder.dotall(self.search.multiline_dotall);
             }
-            if self.crlf {
+            if self.search.line_terminator.is_crlf() {
                 builder.crlf(true);
             }
             let m = builder.build_many(&self.patterns.patterns)?;
@@ -477,52 +466,7 @@ impl HiArgs {
     /// If there was a problem building the matcher (such as a regex syntax
     /// error), then an error is returned.
     fn matcher_rust(&self) -> anyhow::Result<PatternMatcher> {
-        let mut builder = grep::regex::RegexMatcherBuilder::new();
-        builder
-            .multi_line(true)
-            .unicode(!self.no_unicode)
-            .octal(false)
-            .fixed_strings(self.fixed_strings);
-        match self.case {
-            CaseMode::Sensitive => builder.case_insensitive(false),
-            CaseMode::Insensitive => builder.case_insensitive(true),
-            CaseMode::Smart => builder.case_smart(true),
-        };
-        if let Some(ref boundary) = self.boundary {
-            match *boundary {
-                BoundaryMode::Line => builder.whole_line(true),
-                BoundaryMode::Word => builder.word(true),
-            };
-        }
-        if self.multiline {
-            builder.dot_matches_new_line(self.multiline_dotall);
-            if self.crlf {
-                builder.crlf(true).line_terminator(None);
-            }
-        } else {
-            builder.line_terminator(Some(b'\n')).dot_matches_new_line(false);
-            if self.crlf {
-                builder.crlf(true);
-            }
-            // We don't need to set this in multiline mode since multiline
-            // matchers don't use optimizations related to line terminators.
-            // Moreover, a multiline regex used with --null-data should
-            // be allowed to match NUL bytes explicitly, which this would
-            // otherwise forbid.
-            if self.null_data {
-                builder.line_terminator(Some(b'\x00'));
-            }
-        }
-        if let Some(limit) = self.regex_size_limit {
-            builder.size_limit(limit);
-        }
-        if let Some(limit) = self.dfa_size_limit {
-            builder.dfa_size_limit(limit);
-        }
-        if !self.binary.is_none() {
-            builder.ban_byte(Some(b'\x00'));
-        }
-        let m = match builder.build_many(&self.patterns.patterns) {
+        let m = match self.search.matcher(&self.patterns.patterns) {
             Ok(m) => m,
             Err(err) => {
                 anyhow::bail!(suggest_text(suggest_multiline(err.to_string())))
@@ -537,7 +481,7 @@ impl HiArgs {
     /// When this returns false, it is impossible for ripgrep to ever report
     /// a match.
     pub(crate) fn matches_possible(&self) -> bool {
-        if self.patterns.patterns.is_empty() && !self.invert_match {
+        if self.patterns.patterns.is_empty() && !self.search.invert_match {
             return false;
         }
         if self.max_count == Some(0) {
@@ -730,22 +674,11 @@ impl HiArgs {
 
     /// Build a searcher from the command line parameters.
     pub(crate) fn searcher(&self) -> anyhow::Result<grep::searcher::Searcher> {
-        let line_term = if self.crlf {
-            grep::matcher::LineTerminator::crlf()
-        } else if self.null_data {
-            grep::matcher::LineTerminator::byte(b'\x00')
-        } else {
-            grep::matcher::LineTerminator::byte(b'\n')
-        };
-        let mut builder = grep::searcher::SearcherBuilder::new();
+        let mut builder = self.search.searcher_builder();
         builder
             .max_matches(self.max_count)
-            .line_terminator(line_term)
-            .invert_match(self.invert_match)
             .line_number(self.line_number)
-            .multi_line(self.multiline)
             .memory_map(self.mmap_choice.clone())
-            .stop_on_nonmatch(self.stop_on_nonmatch)
             .max_bytes(self.max_bytes);
         match self.context {
             ContextMode::Passthru => {
@@ -905,27 +838,13 @@ impl HiArgs {
                 }
             }
         }
+        self.walk.configure(&mut builder);
         builder
-            .max_depth(self.max_depth)
-            .follow_links(self.follow)
-            .max_filesize(self.max_filesize)
             .threads(self.threads)
-            .same_file_system(self.one_file_system)
             .skip_stdout(matches!(self.mode, Mode::Search(_)))
             .overrides(self.globs.clone())
             .types(self.types.clone())
-            .hidden(!self.hidden)
-            .parents(!self.no_ignore_parent)
-            .ignore(!self.no_ignore_dot)
-            .git_global(!self.no_ignore_vcs && !self.no_ignore_global)
-            .git_ignore(!self.no_ignore_vcs)
-            .git_exclude(!self.no_ignore_vcs && !self.no_ignore_exclude)
-            .require_git(!self.no_require_git)
-            .ignore_case_insensitive(self.ignore_file_case_insensitive)
             .current_dir(&self.cwd);
-        if !self.no_ignore_dot {
-            builder.add_custom_ignore_filename(".rgignore");
-        }
         // When we want to sort paths lexicographically in ascending order,
         // then we can actually do this during directory traversal itself.
         // Otherwise, sorting is done by collecting all paths, sorting them and

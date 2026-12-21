@@ -2,6 +2,8 @@
 Provides the definition of low level arguments from CLI flags.
 */
 
+pub(crate) use ripgrep::{BoundaryMode, CaseMode};
+
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
@@ -255,15 +257,6 @@ pub(crate) enum BinaryMode {
     AsText,
 }
 
-/// Indicates what kind of boundary mode to use (line or word).
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum BoundaryMode {
-    /// Only allow matches when surrounded by line boundaries.
-    Line,
-    /// Only allow matches when surrounded by word boundaries.
-    Word,
-}
-
 /// Indicates the buffer mode that ripgrep should use when printing output.
 ///
 /// The default is `Auto`.
@@ -284,22 +277,6 @@ pub(crate) enum BufferMode {
     /// This is useful for maximum performance, particularly when printing
     /// lots of results.
     Block,
-}
-
-/// Indicates the case mode for how to interpret all patterns given to ripgrep.
-///
-/// The default is `Sensitive`.
-#[derive(Debug, Default, Eq, PartialEq)]
-pub(crate) enum CaseMode {
-    /// Patterns are matched case sensitively. i.e., `a` does not match `A`.
-    #[default]
-    Sensitive,
-    /// Patterns are matched case insensitively. i.e., `a` does match `A`.
-    Insensitive,
-    /// Patterns are automatically matched case insensitively only when they
-    /// consist of all lowercase literal characters. For example, the pattern
-    /// `a` will match `A` but `A` will not match `a`.
-    Smart,
 }
 
 /// Indicates whether ripgrep should include color/hyperlinks in its output.

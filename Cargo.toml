@@ -25,6 +25,9 @@ autotests = false
 edition.workspace = true
 rust-version.workspace = true
 
+[lib]
+path = "crates/core/lib.rs"
+
 [[bin]]
 bench = false
 path = "crates/core/main.rs"
