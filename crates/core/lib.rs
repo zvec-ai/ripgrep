@@ -190,7 +190,7 @@ fn search_parallel(plan: &Plan, mode: SearchMode) -> anyhow::Result<bool> {
     let searched = AtomicBool::new(false);
 
     let mut searcher = plan.worker(args.printer(mode, bufwtr.buffer()))?;
-    plan.visit(&mut searcher, |searcher, result| {
+    plan.visit(None, &mut searcher, |searcher, result| {
         let haystack = match plan.haystack(&haystack_builder, result) {
             Some(haystack) => haystack,
             None => return WalkState::Continue,

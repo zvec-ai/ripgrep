@@ -75,6 +75,8 @@ pub(crate) type Source =
 #[derive(Default)]
 pub struct SearchOptions {
     pub search: crate::SearchConfig,
+    /// Use the same snapshot and binary policies as a CLI revision query.
+    pub revision: Option<String>,
     pub walk: crate::WalkConfig,
     pub paths: Vec<PathBuf>,
     pub pattern_files: Vec<PathBuf>,
@@ -184,8 +186,11 @@ impl Plan {
     /// Visit entries with the same per-thread worker reuse as native search.
     /// Single-threaded callers keep their worker. Parallel visitors each get
     /// a private clone and can stop all traversal by returning Quit.
+    /// Passing previously selected files skips directory descent and filtering.
+    /// This is for resuming a search, not for selecting new input paths.
     pub fn visit<W: Clone + Send>(
         &self,
+        selected_files: Option<&[PathBuf]>,
         worker: &mut W,
         visit: impl Fn(
             &mut W,
@@ -193,8 +198,21 @@ impl Plan {
         ) -> ignore::WalkState
         + Sync,
     ) -> Result<()> {
-        let builder = self.walk()?;
-        if self.args.threads() == 1 {
+        let builder = match selected_files {
+            None => self.walk()?,
+            Some([]) => return Ok(()),
+            Some(files) => {
+                let mut builder = ignore::WalkBuilder::from_iter(files);
+                builder
+                    .standard_filters(false)
+                    .max_depth(Some(0))
+                    .threads(self.args.threads());
+                builder
+            }
+        };
+        if self.args.threads() == 1
+            || selected_files.is_some_and(|files| files.len() == 1)
+        {
             for entry in builder.build() {
                 if matches!(visit(worker, entry), ignore::WalkState::Quit) {
                     break;
@@ -291,6 +309,26 @@ mod tests {
             worker.printer().0,
             [(2, "Needle\n".into()), (1, "NEEDLE\n".into())]
         );
+    }
+
+    #[test]
+    fn library_revision_uses_git_binary_detection() {
+        let mut options = SearchOptions {
+            revision: Some("HEAD".to_owned()),
+            ..SearchOptions::default()
+        };
+        options.search.ban_nul = true;
+        let path = Path::new("file");
+        let plan = Plan::compile(Path::new("."), &["needle".into()], options)
+            .unwrap();
+        assert_eq!(plan.revision(), Some("HEAD"));
+        let mut worker = plan.worker(Lines::default()).unwrap();
+        worker.search_bytes(path, b"\x00\nneedle\n").unwrap();
+        assert!(worker.printer().0.is_empty());
+        let mut bytes = vec![b'x'; 8000];
+        bytes.extend_from_slice(b"\x00\nneedle\n");
+        worker.search_bytes(path, &bytes).unwrap();
+        assert_eq!(worker.printer().0, [(2, "needle\n".into())]);
     }
 
     #[test]

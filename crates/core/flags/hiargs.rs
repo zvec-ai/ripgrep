@@ -125,6 +125,12 @@ impl HiArgs {
     ) -> anyhow::Result<Self> {
         let cwd = std::path::absolute(root)?;
         let mut low = LowArgs {
+            extra: crate::api::Extensions {
+                revision: options.revision,
+                ..Default::default()
+            },
+            follow: options.walk.follow,
+            one_file_system: options.walk.one_file_system,
             patterns: patterns
                 .iter()
                 .cloned()
