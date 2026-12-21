@@ -36,7 +36,6 @@ static ERRORED: AtomicBool = AtomicBool::new(false);
 /// This locks stdout, not stderr, even though this prints to stderr. This
 /// avoids the appearance of interleaving output when stdout and stderr both
 /// correspond to a tty.
-#[macro_export]
 macro_rules! eprintln_locked {
     ($($tt:tt)*) => {{
         {
@@ -74,10 +73,9 @@ macro_rules! eprintln_locked {
 }
 
 /// Emit a non-fatal error message, unless messages were disabled.
-#[macro_export]
 macro_rules! message {
     ($($tt:tt)*) => {
-        if crate::messages::messages() {
+        if $crate::messages::messages() {
             eprintln_locked!($($tt)*);
         }
     }
@@ -85,20 +83,18 @@ macro_rules! message {
 
 /// Like message, but sets ripgrep's "errored" flag, which controls the exit
 /// status.
-#[macro_export]
 macro_rules! err_message {
     ($($tt:tt)*) => {
-        crate::messages::set_errored();
+        $crate::messages::set_errored();
         message!($($tt)*);
     }
 }
 
 /// Emit a non-fatal ignore-related error message (like a parse error), unless
 /// ignore-messages were disabled.
-#[macro_export]
 macro_rules! ignore_message {
     ($($tt:tt)*) => {
-        if crate::messages::messages() && crate::messages::ignore_messages() {
+        if $crate::messages::messages() && $crate::messages::ignore_messages() {
             eprintln_locked!($($tt)*);
         }
     }

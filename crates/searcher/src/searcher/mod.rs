@@ -940,6 +940,11 @@ impl Searcher {
         self.config.max_matches
     }
 
+    /// Update the match limit for subsequent searches without reallocating buffers.
+    pub fn set_max_matches(&mut self, limit: Option<u64>) {
+        self.config.max_matches = limit;
+    }
+
     /// Returns true if and only if this searcher will choose a multi-line
     /// strategy given the provided matcher.
     ///

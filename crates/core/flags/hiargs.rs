@@ -7,9 +7,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::Context;
 #[cfg(feature = "pcre2")]
-use ripgrep::{BoundaryMode, CaseMode};
+use crate::{BoundaryMode, CaseMode};
+use anyhow::Context;
 
 use {
     bstr::{BString, ByteSlice, io::BufReadExt},
@@ -38,8 +38,9 @@ use crate::{
 /// level arguments aren't created until parsing has completely finished.
 #[derive(Debug)]
 pub(crate) struct HiArgs {
-    walk: ripgrep::WalkConfig,
-    search: ripgrep::SearchConfig,
+    pub(crate) extra: crate::api::Extensions,
+    walk: crate::WalkConfig,
+    search: crate::SearchConfig,
     binary: BinaryDetection,
     buffer: BufferMode,
     byte_offset: bool,
@@ -89,6 +90,25 @@ pub(crate) struct HiArgs {
 }
 
 impl HiArgs {
+    pub(crate) fn selection(&self) -> crate::Selection<'_> {
+        crate::Selection {
+            paths: &self.paths.paths,
+            threads: self.threads,
+            max_depth: self.walk.max_depth,
+            max_filesize: self.walk.max_filesize,
+            globs: &self.globs,
+            types: &self.types,
+        }
+    }
+
+    pub(crate) fn transcodes(&self) -> bool {
+        matches!(self.encoding, EncodingMode::Some(_))
+    }
+
+    pub(crate) fn allows_source(&self) -> bool {
+        !self.search_zip && self.pre.is_none() && !self.transcodes()
+    }
+
     /// Convert low level arguments into high level arguments.
     ///
     /// This process can fail for a variety of reasons. For example, invalid
@@ -123,6 +143,46 @@ impl HiArgs {
         }
 
         let mut state = State::new()?;
+        if low.extra.limit.is_some() {
+            anyhow::ensure!(
+                matches!(low.mode, Mode::Search(_)),
+                "--limit requires a search"
+            );
+        }
+        if low.extra.revision.is_some() {
+            anyhow::ensure!(
+                low.extra.modified_after.is_none()
+                    && low.extra.modified_before.is_none(),
+                "--rev cannot use --modified-after or --modified-before",
+            );
+            anyhow::ensure!(
+                matches!(low.mode, Mode::Search(_) | Mode::Files),
+                "--rev requires a pattern or --files",
+            );
+            anyhow::ensure!(
+                low.pre.is_none()
+                    && low.pre_glob.is_empty()
+                    && !low.search_zip
+                    && !low.follow
+                    && low.ignore_file.is_empty()
+                    && !low.one_file_system,
+                "--rev cannot use --pre, --pre-glob, -z, -L, --ignore-file or --one-file-system",
+            );
+            anyhow::ensure!(
+                low.sort.as_ref().is_none_or(|s| !s.reverse && s.kind == SortModeKind::Path),
+                "--rev supports only ascending path order",
+            );
+            anyhow::ensure!(
+                !matches!(low.mode, Mode::Files) || low.max_filesize.is_none(),
+                "--rev --files cannot use --max-filesize",
+            );
+            low.mmap = MmapMode::Never;
+            if matches!(low.encoding, EncodingMode::Auto) {
+                low.encoding = EncodingMode::Disabled;
+            }
+        }
+
+        state.literal_dash = low.extra.revision.is_some();
         let patterns = Patterns::from_low_args(&mut state, &mut low)?;
         let paths = Paths::from_low_args(&mut state, &patterns, &mut low)?;
 
@@ -150,7 +210,10 @@ impl HiArgs {
         let quit_after_match = stats.is_none() && low.quiet;
         let env_threads =
             if low.threads.is_none() { threads_from_env()? } else { None };
-        let threads = if low.sort.is_some() || paths.is_one_file {
+        let threads = if low.extra.limit.is_some()
+            || low.sort.is_some()
+            || paths.is_one_file
+        {
             1
         } else if let Some(threads) = low.threads {
             log::trace!("using thread count {threads} from CLI");
@@ -245,7 +308,8 @@ impl HiArgs {
         };
 
         Ok(HiArgs {
-            walk: ripgrep::WalkConfig {
+            extra: low.extra,
+            walk: crate::WalkConfig {
                 max_depth: low.max_depth,
                 max_filesize: low.max_filesize,
                 follow: low.follow,
@@ -259,7 +323,7 @@ impl HiArgs {
                 no_require_git: low.no_require_git,
                 ignore_file_case_insensitive: low.ignore_file_case_insensitive,
             },
-            search: ripgrep::SearchConfig {
+            search: crate::SearchConfig {
                 case: low.case,
                 boundary: low.boundary,
                 fixed_strings: low.fixed_strings,
@@ -603,7 +667,7 @@ impl HiArgs {
         // knows whether something has been printed or not. But for the single
         // threaded case, we don't use a buffer writer and thus can let the
         // printer own this.
-        if self.threads == 1 {
+        if self.threads == 1 && self.extra.revision.is_none() {
             builder.separator_search(self.file_separator.clone());
         }
         builder.build(wtr)
@@ -664,12 +728,13 @@ impl HiArgs {
     ) -> anyhow::Result<SearchWorker<W>> {
         let mut builder = SearchWorkerBuilder::new();
         builder
+            .raw_snapshot(self.extra.revision.is_some() && !self.transcodes())
             .preprocessor(self.pre.clone())?
             .preprocessor_globs(self.pre_globs.clone())
             .search_zip(self.search_zip)
             .binary_detection_explicit(self.binary.explicit.clone())
             .binary_detection_implicit(self.binary.implicit.clone());
-        Ok(builder.build(matcher, searcher, printer))
+        Ok(builder.build(matcher, searcher, printer, self.extra.limit))
     }
 
     /// Build a searcher from the command line parameters.
@@ -871,6 +936,8 @@ impl HiArgs {
 /// generated.
 #[derive(Debug)]
 struct State {
+    // A snapshot may contain a regular file named "-".
+    literal_dash: bool,
     /// Whether it's believed that tty is connected to stdout. Note that on
     /// unix systems, this is always correct. On Windows, heuristics are used
     /// by Rust's standard library, particularly for cygwin/MSYS environments.
@@ -894,6 +961,7 @@ impl State {
         let cwd = current_dir()?;
         log::debug!("read CWD from environment: {}", cwd.display());
         Ok(State {
+            literal_dash: false,
             is_terminal_stdout: std::io::stdout().is_terminal(),
             stdin_consumed: false,
             cwd,
@@ -1037,7 +1105,10 @@ impl Paths {
         // patterns have already been read from LowArgs. This lets us safely
         // assume that all remaining positional arguments are intended to be
         // file paths.
-        if state.stdin_consumed && low.inputs.iter().any(|i| i.is_stdin()) {
+        if !state.literal_dash
+            && state.stdin_consumed
+            && low.inputs.iter().any(|i| i.is_stdin())
+        {
             anyhow::bail!(
                 "error: attempted to read patterns or input file paths \
                  from stdin while also searching stdin",
@@ -1053,7 +1124,7 @@ impl Paths {
         }
         log::debug!("number of paths given to search: {}", paths.len());
         if !paths.is_empty() {
-            let is_one_file = paths.len() == 1
+            let is_one_file = !state.literal_dash && paths.len() == 1
                 // Note that we specifically use `!paths[0].is_dir()` here
                 // instead of `paths[0].is_file()`. Namely, the latter can
                 // return `false` even when the path is something resembling
@@ -1077,7 +1148,8 @@ impl Paths {
         // consequence of letting the user type 'rg foo' and "guessing" that
         // they meant to search the CWD.
         let is_readable_stdin = grep::cli::is_readable_stdin();
-        let use_cwd = !is_readable_stdin
+        let use_cwd = low.extra.revision.is_some()
+            || !is_readable_stdin
             || state.stdin_consumed
             || !matches!(low.mode, Mode::Search(_));
         log::debug!(
@@ -1121,14 +1193,17 @@ impl Paths {
         // - Files or stdin: this needs to handle `stdin_consumed`
         match input {
             InputSource::PositionalArgument(_) => {
-                if state.stdin_consumed && input.is_stdin() {
+                if !state.literal_dash
+                    && state.stdin_consumed
+                    && input.is_stdin()
+                {
                     anyhow::bail!(
                         "error: attempted to read from stdin: stdin \
                          has already been consumed",
                     );
                 }
-                state.stdin_consumed =
-                    state.stdin_consumed || input.is_stdin();
+                state.stdin_consumed = state.stdin_consumed
+                    || (!state.literal_dash && input.is_stdin());
                 Self::consume_input(state, std::io::empty(), input, output)?;
             }
             InputSource::LineTerminated(ref path)
@@ -1177,7 +1252,7 @@ impl Paths {
                             input
                         )));
                     }
-                    if line == b"-" {
+                    if !state.literal_dash && line == b"-" {
                         if state.stdin_consumed {
                             return Err(std::io::Error::other(format!(
                                 "error: attempted to read `-` line in {} from \
@@ -1195,7 +1270,7 @@ impl Paths {
                 })?,
             InputSource::NulTerminated(_) => std::io::BufReader::new(read)
                 .for_byte_record(b'\x00', |record| {
-                    if record == b"-" {
+                    if !state.literal_dash && record == b"-" {
                         if state.stdin_consumed {
                             return Err(std::io::Error::other(format!(
                                 "error: attempted to read `-` line in {} from \

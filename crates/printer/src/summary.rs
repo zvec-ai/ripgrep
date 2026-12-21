@@ -516,6 +516,11 @@ impl<'p, 's, M: Matcher, W: WriteColor> SummarySink<'p, 's, M, W> {
         }
     }
 
+    /// Return the match count for the most recent search.
+    pub fn match_count(&self) -> u64 {
+        self.match_count
+    }
+
     /// If binary data was found in the previous search, this returns the
     /// offset at which the binary data was first detected.
     ///

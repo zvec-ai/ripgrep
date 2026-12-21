@@ -2,7 +2,7 @@
 Provides the definition of low level arguments from CLI flags.
 */
 
-pub(crate) use ripgrep::{BoundaryMode, CaseMode};
+pub(crate) use crate::{BoundaryMode, CaseMode};
 
 use std::{
     ffi::{OsStr, OsString},
@@ -33,6 +33,7 @@ use {
 /// method on the corresponding implementation of the `Flag` trait.
 #[derive(Debug, Default)]
 pub(crate) struct LowArgs {
+    pub(crate) extra: crate::api::Extensions,
     // Essential arguments.
     pub(crate) special: Option<SpecialMode>,
     pub(crate) mode: Mode,

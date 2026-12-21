@@ -46,10 +46,12 @@ impl<T> ParseResult<T> {
 }
 
 /// Parse CLI arguments and convert then to their high level representation.
-pub(crate) fn parse() -> ParseResult<HiArgs> {
-    parse_low().and_then(|low| match HiArgs::from_low_args(low) {
-        Ok(hi) => ParseResult::Ok(hi),
-        Err(err) => ParseResult::Err(err),
+pub(crate) fn parse(argv: &[OsString], embedded: bool) -> ParseResult<HiArgs> {
+    parse_low(argv, embedded).and_then(|low| {
+        match HiArgs::from_low_args(low) {
+            Ok(hi) => ParseResult::Ok(hi),
+            Err(err) => ParseResult::Err(err),
+        }
     })
 }
 
@@ -61,7 +63,7 @@ pub(crate) fn parse() -> ParseResult<HiArgs> {
 ///
 /// This will also set one-time global state flags, such as the log level and
 /// whether messages should be printed.
-fn parse_low() -> ParseResult<LowArgs> {
+fn parse_low(argv: &[OsString], embedded: bool) -> ParseResult<LowArgs> {
     if let Err(err) = crate::logger::Logger::init() {
         let err = anyhow::anyhow!("failed to initialize logger: {err}");
         return ParseResult::Err(err);
@@ -69,7 +71,7 @@ fn parse_low() -> ParseResult<LowArgs> {
 
     let parser = Parser::new();
     let mut low = LowArgs::default();
-    if let Err(err) = parser.parse(std::env::args_os().skip(1), &mut low) {
+    if let Err(err) = parser.parse(argv.iter().cloned(), &mut low, embedded) {
         return ParseResult::Err(err);
     }
     // Even though we haven't parsed the config file yet (assuming it exists),
@@ -100,11 +102,11 @@ fn parse_low() -> ParseResult<LowArgs> {
     // The final arguments are just the arguments from the CLI appending to
     // the end of the config arguments.
     let mut final_args = config_args;
-    final_args.extend(std::env::args_os().skip(1));
+    final_args.extend_from_slice(argv);
 
     // Now do the CLI parsing dance again.
     let mut low = LowArgs::default();
-    if let Err(err) = parser.parse(final_args.into_iter(), &mut low) {
+    if let Err(err) = parser.parse(final_args, &mut low, embedded) {
         return ParseResult::Err(err);
     }
     // Reset the message and logging levels, since they could have changed.
@@ -140,7 +142,7 @@ pub(crate) fn parse_low_raw(
     rawargs: impl IntoIterator<Item = impl Into<OsString>>,
 ) -> anyhow::Result<LowArgs> {
     let mut args = LowArgs::default();
-    Parser::new().parse(rawargs, &mut args)?;
+    Parser::new().parse(rawargs, &mut args, false)?;
     Ok(args)
 }
 
@@ -218,7 +220,12 @@ impl Parser {
     /// Parse the given CLI arguments into a low level representation.
     ///
     /// The iterator given should *not* start with the binary name.
-    fn parse<I, O>(&self, rawargs: I, args: &mut LowArgs) -> anyhow::Result<()>
+    fn parse<I, O>(
+        &self,
+        rawargs: I,
+        args: &mut LowArgs,
+        embedded: bool,
+    ) -> anyhow::Result<()>
     where
         I: IntoIterator<Item = O>,
         O: Into<OsString>,
@@ -256,6 +263,17 @@ impl Parser {
                     // Special case -V/--version since behavior is different
                     // based on whether short or long flag is given.
                     args.special = Some(SpecialMode::VersionLong);
+                    continue;
+                }
+                lexopt::Arg::Long(name)
+                    if embedded
+                        && crate::api::Extensions::recognizes(name) =>
+                {
+                    let name = name.to_owned();
+                    let value = p.value().with_context(|| {
+                        format!("expected a value for --{name}")
+                    })?;
+                    args.extra.set(&name, value)?;
                     continue;
                 }
                 lexopt::Arg::Long(name) => self.find_long(name),
@@ -476,4 +494,44 @@ fn ngrams(flag_name: &str) -> BagOfWords<'_> {
         _ => slice.windows(3).map(Cow::Borrowed).collect(),
     };
     BTreeSet::from_iter(seq)
+}
+
+#[cfg(test)]
+mod embedded_tests {
+    use super::{LowArgs, Parser};
+
+    #[test]
+    fn extensions_are_opt_in_and_obey_rg_tokenization() {
+        let parser = Parser::new();
+        let mut args = LowArgs::default();
+        assert!(parser.parse(["--rev", "HEAD"], &mut args, false).is_err());
+        let mut args = LowArgs::default();
+        parser
+            .parse(
+                ["-e", "--rev", "--limit=2", "--", "--rev", "HEAD"],
+                &mut args,
+                true,
+            )
+            .unwrap();
+        assert_eq!(None, args.extra.revision);
+        assert_eq!(Some(2), args.extra.limit);
+        assert_eq!(2, args.inputs.len());
+        assert_eq!(1, args.patterns.len());
+    }
+
+    #[test]
+    fn validate_embedded_values() {
+        let parser = Parser::new();
+        let mut args = LowArgs::default();
+        parser
+            .parse(["--rev=HEAD", "--modified-after", "0"], &mut args, true)
+            .unwrap();
+        assert_eq!(Some("HEAD"), args.extra.revision.as_deref());
+        assert_eq!(Some("0"), args.extra.modified_after.as_deref());
+        for invalid in
+            ["--rev=main", "--limit=0", "--mode=unknown", "--modified-before"]
+        {
+            assert!(parser.parse([invalid], &mut args, true).is_err());
+        }
+    }
 }

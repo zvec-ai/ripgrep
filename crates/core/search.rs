@@ -20,6 +20,7 @@ struct Config {
     preprocessor: Option<std::path::PathBuf>,
     preprocessor_globs: ignore::overrides::Override,
     search_zip: bool,
+    raw_snapshot: bool,
     binary_implicit: grep::searcher::BinaryDetection,
     binary_explicit: grep::searcher::BinaryDetection,
 }
@@ -30,6 +31,7 @@ impl Default for Config {
             preprocessor: None,
             preprocessor_globs: ignore::overrides::Override::empty(),
             search_zip: false,
+            raw_snapshot: false,
             binary_implicit: grep::searcher::BinaryDetection::none(),
             binary_explicit: grep::searcher::BinaryDetection::none(),
         }
@@ -58,6 +60,11 @@ impl SearchWorkerBuilder {
         SearchWorkerBuilder { config: Config::default(), command_builder }
     }
 
+    pub(crate) fn raw_snapshot(&mut self, yes: bool) -> &mut Self {
+        self.config.raw_snapshot = yes;
+        self
+    }
+
     /// Create a new search worker using the given searcher, matcher and
     /// printer.
     pub(crate) fn build<W: WriteColor>(
@@ -65,6 +72,7 @@ impl SearchWorkerBuilder {
         matcher: PatternMatcher,
         searcher: grep::searcher::Searcher,
         printer: Printer<W>,
+        remaining: Option<u64>,
     ) -> SearchWorker<W> {
         let config = self.config.clone();
         let command_builder = self.command_builder.clone();
@@ -76,6 +84,7 @@ impl SearchWorkerBuilder {
         });
         SearchWorker {
             config,
+            remaining,
             command_builder,
             decomp_builder,
             matcher,
@@ -170,6 +179,7 @@ impl SearchWorkerBuilder {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SearchResult {
     has_match: bool,
+    match_count: u64,
     stats: Option<grep::printer::Stats>,
 }
 
@@ -228,6 +238,7 @@ impl<W: WriteColor> Printer<W> {
 /// multiple threads, it is better to create a new worker for each thread.
 #[derive(Clone, Debug)]
 pub(crate) struct SearchWorker<W> {
+    remaining: Option<u64>,
     config: Config,
     command_builder: grep::cli::CommandReaderBuilder,
     /// This is `None` when `search_zip` is not enabled, since in this case it
@@ -245,6 +256,7 @@ impl<W: WriteColor> SearchWorker<W> {
     pub(crate) fn search(
         &mut self,
         haystack: &crate::haystack::Haystack,
+        source: Option<&crate::api::Source>,
     ) -> io::Result<SearchResult> {
         let bin = if haystack.is_explicit() {
             self.config.binary_explicit.clone()
@@ -257,6 +269,10 @@ impl<W: WriteColor> SearchWorker<W> {
         self.searcher.set_binary_detection(bin);
         if haystack.is_stdin() {
             self.search_reader(path, &mut io::stdin().lock())
+        } else if let Some(read) = source
+            && let Some(bytes) = read(path)?
+        {
+            self.execute(path, Input::Bytes(&bytes))
         } else if self.should_preprocess(path) {
             self.search_preprocessor(path)
         } else if self.should_decompress(path) {
@@ -266,6 +282,30 @@ impl<W: WriteColor> SearchWorker<W> {
         } else {
             self.search_path(path)
         }
+    }
+
+    /// Search already decoded source bytes without reopening a worktree path.
+    pub(crate) fn search_bytes(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+    ) -> io::Result<SearchResult> {
+        use bstr::ByteSlice;
+        use grep::searcher::BinaryDetection;
+        let detection = self.config.binary_implicit.clone();
+        if self.config.raw_snapshot && detection == BinaryDetection::quit(0) {
+            // Git's default binary heuristic examines only the first 8000 bytes.
+            if bytes[..bytes.len().min(8000)].find_byte(0).is_some() {
+                return Ok(SearchResult::default());
+            }
+        } else {
+            self.searcher.set_binary_detection(detection);
+        }
+        self.execute(path, Input::Bytes(bytes))
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.remaining == Some(0)
     }
 
     /// Return a mutable reference to the underlying printer.
@@ -374,110 +414,89 @@ impl<W: WriteColor> SearchWorker<W> {
 
     /// Search the contents of the given file path.
     fn search_path(&mut self, path: &Path) -> io::Result<SearchResult> {
-        use self::PatternMatcher::*;
-
-        let (searcher, printer) = (&mut self.searcher, &mut self.printer);
-        match self.matcher {
-            RustRegex(ref m) => search_path(m, searcher, printer, path),
-            #[cfg(feature = "pcre2")]
-            PCRE2(ref m) => search_path(m, searcher, printer, path),
-        }
+        self.execute(path, Input::File(path))
     }
 
-    /// Executes a search on the given reader, which may or may not correspond
-    /// directly to the contents of the given file path. Instead, the reader
-    /// may actually cause something else to be searched (for example, when
-    /// a preprocessor is set or when decompression is enabled). In those
-    /// cases, the file path is used for visual purposes only.
-    ///
-    /// Generally speaking, this method should only be used when there is no
-    /// other choice. Searching via `search_path` provides more opportunities
-    /// for optimizations (such as memory maps).
     fn search_reader<R: io::Read>(
         &mut self,
         path: &Path,
         rdr: &mut R,
     ) -> io::Result<SearchResult> {
+        self.execute(path, Input::Reader(rdr))
+    }
+
+    fn execute(
+        &mut self,
+        path: &Path,
+        input: Input<'_>,
+    ) -> io::Result<SearchResult> {
         use self::PatternMatcher::*;
-
         let (searcher, printer) = (&mut self.searcher, &mut self.printer);
-        match self.matcher {
-            RustRegex(ref m) => search_reader(m, searcher, printer, path, rdr),
+        // --limit is a global budget on the single worker, while -m applies
+        // independently to each file. Neither changes the normal rg path.
+        if let Some(n) = self.remaining {
+            searcher.set_max_matches(Some(
+                searcher.max_matches().map_or(n, |m| m.min(n)),
+            ));
+        }
+        let result = match &self.matcher {
+            RustRegex(m) => printer.report(path, m, searcher, input),
             #[cfg(feature = "pcre2")]
-            PCRE2(ref m) => search_reader(m, searcher, printer, path, rdr),
+            PCRE2(m) => printer.report(path, m, searcher, input),
+        }?;
+        if let Some(ref mut remaining) = self.remaining {
+            *remaining = remaining.saturating_sub(result.match_count);
+        }
+        Ok(result)
+    }
+}
+
+/// Keep files on the fast path and never reopen a path for in-memory data.
+enum Input<'a> {
+    File(&'a Path),
+    Reader(&'a mut dyn io::Read),
+    Bytes(&'a [u8]),
+}
+
+impl Input<'_> {
+    #[inline]
+    fn search<M: Matcher, S: grep::searcher::Sink<Error = io::Error>>(
+        self,
+        searcher: &mut grep::searcher::Searcher,
+        matcher: &M,
+        sink: S,
+    ) -> io::Result<()> {
+        match self {
+            Self::File(path) => searcher.search_path(matcher, path, sink),
+            Self::Reader(rdr) => searcher.search_reader(matcher, rdr, sink),
+            Self::Bytes(bytes) => searcher.search_slice(matcher, bytes, sink),
         }
     }
 }
 
-/// Search the contents of the given file path using the given matcher,
-/// searcher and printer.
-fn search_path<M: Matcher, W: WriteColor>(
-    matcher: M,
-    searcher: &mut grep::searcher::Searcher,
-    printer: &mut Printer<W>,
-    path: &Path,
-) -> io::Result<SearchResult> {
-    match *printer {
-        Printer::Standard(ref mut p) => {
-            let mut sink = p.sink_with_path(&matcher, path);
-            searcher.search_path(&matcher, path, &mut sink)?;
-            Ok(SearchResult {
-                has_match: sink.has_match(),
-                stats: sink.stats().cloned(),
-            })
+impl<W: WriteColor> Printer<W> {
+    fn report<M: Matcher>(
+        &mut self,
+        path: &Path,
+        matcher: &M,
+        searcher: &mut grep::searcher::Searcher,
+        input: Input<'_>,
+    ) -> io::Result<SearchResult> {
+        macro_rules! search {
+            ($printer:expr, $stats:expr) => {{
+                let mut sink = $printer.sink_with_path(matcher, path);
+                input.search(searcher, matcher, &mut sink)?;
+                Ok(SearchResult {
+                    has_match: sink.has_match(),
+                    match_count: sink.match_count(),
+                    stats: $stats(sink.stats()).cloned(),
+                })
+            }};
         }
-        Printer::Summary(ref mut p) => {
-            let mut sink = p.sink_with_path(&matcher, path);
-            searcher.search_path(&matcher, path, &mut sink)?;
-            Ok(SearchResult {
-                has_match: sink.has_match(),
-                stats: sink.stats().cloned(),
-            })
-        }
-        Printer::JSON(ref mut p) => {
-            let mut sink = p.sink_with_path(&matcher, path);
-            searcher.search_path(&matcher, path, &mut sink)?;
-            Ok(SearchResult {
-                has_match: sink.has_match(),
-                stats: Some(sink.stats().clone()),
-            })
-        }
-    }
-}
-
-/// Search the contents of the given reader using the given matcher, searcher
-/// and printer.
-fn search_reader<M: Matcher, R: io::Read, W: WriteColor>(
-    matcher: M,
-    searcher: &mut grep::searcher::Searcher,
-    printer: &mut Printer<W>,
-    path: &Path,
-    mut rdr: R,
-) -> io::Result<SearchResult> {
-    match *printer {
-        Printer::Standard(ref mut p) => {
-            let mut sink = p.sink_with_path(&matcher, path);
-            searcher.search_reader(&matcher, &mut rdr, &mut sink)?;
-            Ok(SearchResult {
-                has_match: sink.has_match(),
-                stats: sink.stats().cloned(),
-            })
-        }
-        Printer::Summary(ref mut p) => {
-            let mut sink = p.sink_with_path(&matcher, path);
-            searcher.search_reader(&matcher, &mut rdr, &mut sink)?;
-            Ok(SearchResult {
-                has_match: sink.has_match(),
-                stats: sink.stats().cloned(),
-            })
-        }
-        Printer::JSON(ref mut p) => {
-            let mut sink = p.sink_with_path(&matcher, path);
-            searcher.search_reader(&matcher, &mut rdr, &mut sink)?;
-            Ok(SearchResult {
-                has_match: sink.has_match(),
-                stats: Some(sink.stats().clone()),
-            })
+        match self {
+            Printer::Standard(p) => search!(p, std::convert::identity),
+            Printer::Summary(p) => search!(p, std::convert::identity),
+            Printer::JSON(p) => search!(p, Some),
         }
     }
 }
