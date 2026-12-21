@@ -15,6 +15,8 @@ use std::{
     panic::{RefUnwindSafe, UnwindSafe},
 };
 
+pub use self::parse::takes_separate_value;
+
 pub(crate) use crate::flags::{
     complete::{
         bash::generate as generate_complete_bash,

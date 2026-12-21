@@ -1,12 +1,17 @@
 //! The process API keeps parsing, matching and printing in ripgrep.
 //! Hosts may filter entries, provide extracted text or supply Git blobs.
-use std::{ffi::OsString, io, path::Path, sync::Arc};
+use std::{
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use crate::{
     Selection,
     flags::{HiArgs, Mode},
     haystack::{Haystack, HaystackBuilder},
-    search::{PatternMatcher, Printer, SearchWorker},
+    search::{PatternMatcher, Reporter, SearchWorker},
 };
 use anyhow::Result;
 
@@ -65,6 +70,24 @@ type Filter = dyn Fn(&ignore::DirEntry) -> bool + Send + Sync;
 pub(crate) type Source =
     dyn Fn(&Path) -> io::Result<Option<Vec<u8>>> + Send + Sync;
 
+/// Typed inputs for a library search. Paths and pattern files are resolved
+/// against the supplied root. An empty pattern list with no files lists paths.
+#[derive(Default)]
+pub struct SearchOptions {
+    pub search: crate::SearchConfig,
+    pub walk: crate::WalkConfig,
+    pub paths: Vec<PathBuf>,
+    pub pattern_files: Vec<PathBuf>,
+    pub ignore_files: Vec<PathBuf>,
+    /// Ordered (pattern, case-insensitive) overrides.
+    pub globs: Vec<(String, bool)>,
+    pub file_types: Vec<String>,
+    pub excluded_file_types: Vec<String>,
+    pub threads: usize,
+    /// The caller supplies decoded bytes and needs their exact offsets.
+    pub raw: bool,
+}
+
 /// A query compiled once for all search workers.
 pub struct Plan {
     pub(crate) args: HiArgs,
@@ -74,6 +97,19 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Compile without process configuration, stdio probes or global handlers.
+    pub fn compile(
+        root: &Path,
+        patterns: &[String],
+        options: SearchOptions,
+    ) -> Result<Self> {
+        Self::from_args(HiArgs::for_library(root, patterns, options)?)
+    }
+
+    pub fn matches_possible(&self) -> bool {
+        self.args.matches_possible()
+    }
+
     pub(crate) fn from_args(args: HiArgs) -> Result<Self> {
         let matcher = if matches!(args.mode(), Mode::Files) {
             None
@@ -95,10 +131,8 @@ impl Plan {
         self.args.selection()
     }
 
-    pub(crate) fn worker<W: termcolor::WriteColor>(
-        &self,
-        printer: Printer<W>,
-    ) -> Result<SearchWorker<W>> {
+    /// Each worker has independent scratch space and a caller-supplied reporter.
+    pub fn worker<P: Reporter>(&self, printer: P) -> Result<SearchWorker<P>> {
         let matcher = self
             .matcher
             .as_ref()
@@ -138,12 +172,42 @@ impl Plan {
         }
     }
 
-    pub(crate) fn walk_builder(&self) -> Result<ignore::WalkBuilder> {
+    /// Build a serial or parallel walker with the plan's filters already installed.
+    pub fn walk(&self) -> Result<ignore::WalkBuilder> {
         let mut walker = self.args.walk_builder()?;
         if let Some(filter) = self.filter.clone() {
             walker.filter_entry(move |entry| filter(entry));
         }
         Ok(walker)
+    }
+
+    /// Visit entries with the same per-thread worker reuse as native search.
+    /// Single-threaded callers keep their worker. Parallel visitors each get
+    /// a private clone and can stop all traversal by returning Quit.
+    pub fn visit<W: Clone + Send>(
+        &self,
+        worker: &mut W,
+        visit: impl Fn(
+            &mut W,
+            Result<ignore::DirEntry, ignore::Error>,
+        ) -> ignore::WalkState
+        + Sync,
+    ) -> Result<()> {
+        let builder = self.walk()?;
+        if self.args.threads() == 1 {
+            for entry in builder.build() {
+                if matches!(visit(worker, entry), ignore::WalkState::Quit) {
+                    break;
+                }
+            }
+        } else {
+            builder.build_parallel().run(|| {
+                let mut worker = worker.clone();
+                let visit = &visit;
+                Box::new(move |entry| visit(&mut worker, entry))
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn haystack(
@@ -164,6 +228,7 @@ impl Plan {
     pub fn print_worktree(&self) -> Result<bool> {
         let args = &self.args;
         match args.mode() {
+            Mode::Search(_) if !args.matches_possible() => Ok(false),
             Mode::Search(mode) if args.threads() == 1 => {
                 crate::search(self, mode)
             }
@@ -172,5 +237,77 @@ impl Plan {
             Mode::Files => crate::files_parallel(self),
             _ => unreachable!("only queries produce a plan"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Input, SearchResult};
+    use grep::{
+        matcher::Matcher,
+        searcher::{Searcher, sinks::UTF8},
+    };
+
+    #[derive(Default)]
+    struct Lines(Vec<(u64, String)>);
+
+    impl Reporter for Lines {
+        fn report<M: Matcher>(
+            &mut self,
+            _: &Path,
+            matcher: &M,
+            searcher: &mut Searcher,
+            input: Input<'_>,
+        ) -> io::Result<SearchResult> {
+            let before = self.0.len();
+            input.search(
+                searcher,
+                matcher,
+                UTF8(|n, line| {
+                    self.0.push((n, line.to_owned()));
+                    Ok(true)
+                }),
+            )?;
+            Ok(SearchResult::from_match(self.0.len() != before))
+        }
+    }
+
+    #[test]
+    fn library_worker_reuses_the_plan_for_streams_and_bytes() {
+        let mut options = SearchOptions::default();
+        options.search.case = crate::CaseMode::Insensitive;
+        options.globs.push(("*.RS".to_owned(), true));
+        let plan =
+            Plan::compile(Path::new("."), &["needle".to_owned()], options)
+                .unwrap();
+        let path = Path::new("src/lib.rs");
+        assert!(plan.selection().accepts(path, false, 2));
+        assert!(!plan.selection().accepts(Path::new("README.md"), false, 1));
+        let mut worker = plan.worker(Lines::default()).unwrap();
+        worker.search_reader(path, &mut &b"skip\nNeedle\n"[..]).unwrap();
+        worker.search_bytes(path, b"NEEDLE\n").unwrap();
+        assert_eq!(
+            worker.printer().0,
+            [(2, "Needle\n".into()), (1, "NEEDLE\n".into())]
+        );
+    }
+
+    #[test]
+    fn listing_uses_root_relative_paths_without_reading_stdin() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let options = SearchOptions {
+            paths: vec!["Cargo.toml".into()],
+            ..SearchOptions::default()
+        };
+        let plan = Plan::compile(root, &[], options).unwrap();
+        assert!(plan.is_listing());
+        let files: Vec<_> = plan
+            .walk()
+            .unwrap()
+            .build()
+            .map(|entry| entry.unwrap().into_path())
+            .collect();
+        assert_eq!(files, [root.join("Cargo.toml")]);
     }
 }

@@ -67,13 +67,13 @@ impl SearchWorkerBuilder {
 
     /// Create a new search worker using the given searcher, matcher and
     /// printer.
-    pub(crate) fn build<W: WriteColor>(
+    pub(crate) fn build<P>(
         &self,
         matcher: PatternMatcher,
         searcher: grep::searcher::Searcher,
-        printer: Printer<W>,
+        printer: P,
         remaining: Option<u64>,
-    ) -> SearchWorker<W> {
+    ) -> SearchWorker<P> {
         let config = self.config.clone();
         let command_builder = self.command_builder.clone();
         let decomp_builder = config.search_zip.then(|| {
@@ -177,13 +177,18 @@ impl SearchWorkerBuilder {
 /// every search also has some aggregate statistics or meta data that may be
 /// useful to higher level routines.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct SearchResult {
+pub struct SearchResult {
     has_match: bool,
     match_count: u64,
     stats: Option<grep::printer::Stats>,
 }
 
 impl SearchResult {
+    /// Report whether a custom sink selected anything in this input.
+    pub fn from_match(has_match: bool) -> Self {
+        Self { has_match, match_count: u64::from(has_match), stats: None }
+    }
+
     /// Whether the search found a match or not.
     pub(crate) fn has_match(&self) -> bool {
         self.has_match
@@ -237,7 +242,7 @@ impl<W: WriteColor> Printer<W> {
 /// generally intended to be used from a single thread. When searching using
 /// multiple threads, it is better to create a new worker for each thread.
 #[derive(Clone, Debug)]
-pub(crate) struct SearchWorker<W> {
+pub struct SearchWorker<P> {
     remaining: Option<u64>,
     config: Config,
     command_builder: grep::cli::CommandReaderBuilder,
@@ -248,10 +253,10 @@ pub(crate) struct SearchWorker<W> {
     decomp_builder: Option<grep::cli::DecompressionReaderBuilder>,
     matcher: PatternMatcher,
     searcher: grep::searcher::Searcher,
-    printer: Printer<W>,
+    printer: P,
 }
 
-impl<W: WriteColor> SearchWorker<W> {
+impl<P: Reporter> SearchWorker<P> {
     /// Execute a search over the given haystack.
     pub(crate) fn search(
         &mut self,
@@ -268,7 +273,7 @@ impl<W: WriteColor> SearchWorker<W> {
 
         self.searcher.set_binary_detection(bin);
         if haystack.is_stdin() {
-            self.search_reader(path, &mut io::stdin().lock())
+            self.execute(path, Input::Reader(&mut io::stdin().lock()))
         } else if let Some(read) = source
             && let Some(bytes) = read(path)?
         {
@@ -285,7 +290,7 @@ impl<W: WriteColor> SearchWorker<W> {
     }
 
     /// Search already decoded source bytes without reopening a worktree path.
-    pub(crate) fn search_bytes(
+    pub fn search_bytes(
         &mut self,
         path: &Path,
         bytes: &[u8],
@@ -298,10 +303,22 @@ impl<W: WriteColor> SearchWorker<W> {
             if bytes[..bytes.len().min(8000)].find_byte(0).is_some() {
                 return Ok(SearchResult::default());
             }
+            self.searcher.set_binary_detection(BinaryDetection::none());
         } else {
             self.searcher.set_binary_detection(detection);
         }
         self.execute(path, Input::Bytes(bytes))
+    }
+
+    /// Search a host-provided stream. The path only labels the results.
+    pub fn search_reader(
+        &mut self,
+        path: &Path,
+        rdr: &mut dyn io::Read,
+    ) -> io::Result<SearchResult> {
+        self.searcher
+            .set_binary_detection(self.config.binary_implicit.clone());
+        self.execute(path, Input::Reader(rdr))
     }
 
     pub(crate) fn exhausted(&self) -> bool {
@@ -309,7 +326,7 @@ impl<W: WriteColor> SearchWorker<W> {
     }
 
     /// Return a mutable reference to the underlying printer.
-    pub(crate) fn printer(&mut self) -> &mut Printer<W> {
+    pub fn printer(&mut self) -> &mut P {
         &mut self.printer
     }
 
@@ -353,12 +370,13 @@ impl<W: WriteColor> SearchWorker<W> {
                 ),
             )
         })?;
-        let result = self.search_reader(path, &mut rdr).map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("preprocessor command failed: '{cmd:?}': {err}"),
-            )
-        });
+        let result =
+            self.execute(path, Input::Reader(&mut rdr)).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("preprocessor command failed: '{cmd:?}': {err}"),
+                )
+            });
         let close_result = rdr.close();
         let search_result = result?;
         close_result?;
@@ -373,7 +391,7 @@ impl<W: WriteColor> SearchWorker<W> {
             return self.search_path(path);
         };
         let mut rdr = decomp_builder.build(path)?;
-        let result = self.search_reader(path, &mut rdr);
+        let result = self.execute(path, Input::Reader(&mut rdr));
         let close_result = rdr.close();
         let search_result = result?;
         close_result?;
@@ -405,7 +423,7 @@ impl<W: WriteColor> SearchWorker<W> {
         else {
             return self.search_path(path);
         };
-        let result = self.search_reader(path, &mut rdr);
+        let result = self.execute(path, Input::Reader(&mut rdr));
         let close_result = rdr.close();
         let search_result = result?;
         close_result?;
@@ -415,14 +433,6 @@ impl<W: WriteColor> SearchWorker<W> {
     /// Search the contents of the given file path.
     fn search_path(&mut self, path: &Path) -> io::Result<SearchResult> {
         self.execute(path, Input::File(path))
-    }
-
-    fn search_reader<R: io::Read>(
-        &mut self,
-        path: &Path,
-        rdr: &mut R,
-    ) -> io::Result<SearchResult> {
-        self.execute(path, Input::Reader(rdr))
     }
 
     fn execute(
@@ -452,15 +462,16 @@ impl<W: WriteColor> SearchWorker<W> {
 }
 
 /// Keep files on the fast path and never reopen a path for in-memory data.
-enum Input<'a> {
+pub enum Input<'a> {
     File(&'a Path),
     Reader(&'a mut dyn io::Read),
     Bytes(&'a [u8]),
 }
 
 impl Input<'_> {
+    /// Search the input once with the reporter's sink.
     #[inline]
-    fn search<M: Matcher, S: grep::searcher::Sink<Error = io::Error>>(
+    pub fn search<M: Matcher, S: grep::searcher::Sink<Error = io::Error>>(
         self,
         searcher: &mut grep::searcher::Searcher,
         matcher: &M,
@@ -474,7 +485,18 @@ impl Input<'_> {
     }
 }
 
-impl<W: WriteColor> Printer<W> {
+/// Connect a worker's matcher and input to a native printer or a custom sink.
+pub trait Reporter {
+    fn report<M: Matcher>(
+        &mut self,
+        path: &Path,
+        matcher: &M,
+        searcher: &mut grep::searcher::Searcher,
+        input: Input<'_>,
+    ) -> io::Result<SearchResult>;
+}
+
+impl<W: WriteColor> Reporter for Printer<W> {
     fn report<M: Matcher>(
         &mut self,
         path: &Path,

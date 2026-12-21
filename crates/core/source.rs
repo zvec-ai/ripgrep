@@ -14,7 +14,7 @@ use termcolor::Buffer;
 use crate::{
     Plan,
     flags::Mode,
-    search::{SearchResult, SearchWorker},
+    search::{Printer, SearchResult, SearchWorker},
 };
 
 /// Only apply these filters to descendants, not explicit file arguments.
@@ -50,7 +50,7 @@ pub struct Output {
 /// Clone once per worker, then reuse the compiled matcher and printer.
 #[derive(Clone)]
 pub struct Worker {
-    inner: SearchWorker<Buffer>,
+    inner: SearchWorker<Printer<Buffer>>,
     prefix: OsString,
     empty: Buffer,
 }
@@ -83,9 +83,8 @@ impl Plan {
     }
 
     /// In quiet mode a single hit is enough unless statistics are requested.
-    /// A size limit makes eligibility path-dependent for identical blobs.
     pub fn first_blob_only(&self) -> bool {
-        self.args.quit_after_match() && self.selection().max_filesize.is_none()
+        self.args.quit_after_match()
     }
 
     pub fn print_paths(&self, paths: &[PathBuf]) -> Result<bool> {

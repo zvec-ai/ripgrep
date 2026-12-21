@@ -146,6 +146,29 @@ pub(crate) fn parse_low_raw(
     Ok(args)
 }
 
+/// Whether an embedded CLI option consumes the next argument as its value.
+/// In a short cluster, the first value-taking flag owns the remaining bytes.
+pub fn takes_separate_value(arg: &str) -> bool {
+    if let Some(name) = arg.strip_prefix("--") {
+        if name.is_empty() || name.contains('=') {
+            return false;
+        }
+        return crate::api::Extensions::recognizes(name)
+            || matches!(Parser::new().find_long(name), FlagLookup::Match(info) if info.takes_value());
+    }
+    let Some(short) = arg.strip_prefix('-') else { return false };
+    let mut flags = short.chars();
+    while let Some(ch) = flags.next() {
+        let FlagLookup::Match(info) = Parser::new().find_short(ch) else {
+            return false;
+        };
+        if info.takes_value() {
+            return flags.as_str().is_empty();
+        }
+    }
+    false
+}
+
 /// Return the metadata for the flag of the given name.
 pub(super) fn lookup(name: &str) -> Option<&'static dyn Flag> {
     // N.B. Creating a new parser might look expensive, but it only builds
@@ -291,17 +314,12 @@ impl Parser {
                     anyhow::bail!("{msg}")
                 }
             };
-            let value = if matches!(mat.kind, FlagInfoKind::Negated) {
-                // Negated flags are always switches, even if the non-negated
-                // flag is not. For example, --context-separator accepts a
-                // value, but --no-context-separator does not.
-                FlagValue::Switch(false)
-            } else if mat.flag.is_switch() {
-                FlagValue::Switch(true)
-            } else {
+            let value = if mat.takes_value() {
                 FlagValue::Value(p.value().with_context(|| {
                     format!("missing value for flag {mat}")
                 })?)
+            } else {
+                FlagValue::Switch(!matches!(mat.kind, FlagInfoKind::Negated))
             };
             mat.flag
                 .update(value, args)
@@ -357,6 +375,13 @@ struct FlagInfo {
     /// The type of flag that is stored for the corresponding Aho-Corasick
     /// pattern.
     kind: FlagInfoKind,
+}
+
+impl FlagInfo {
+    fn takes_value(&self) -> bool {
+        // --context-separator takes a value, but --no-context-separator does not.
+        !matches!(self.kind, FlagInfoKind::Negated) && !self.flag.is_switch()
+    }
 }
 
 /// The kind of flag that is being matched.
@@ -499,6 +524,27 @@ fn ngrams(flag_name: &str) -> BagOfWords<'_> {
 #[cfg(test)]
 mod embedded_tests {
     use super::{LowArgs, Parser};
+
+    #[test]
+    fn separate_values_follow_the_embedded_flag_table() {
+        for arg in ["-r", "-Fe", "--replace", "--maxdepth", "--rev"] {
+            assert!(super::takes_separate_value(arg), "{arg}");
+        }
+        for arg in [
+            "--",
+            "-",
+            "needle",
+            "-Fn",
+            "-Fre",
+            "-e=",
+            "--replace=val",
+            "--no-context-separator",
+            "--rev=HEAD",
+            "--unknown",
+        ] {
+            assert!(!super::takes_separate_value(arg), "{arg}");
+        }
+    }
 
     #[test]
     fn extensions_are_opt_in_and_obey_rg_tokenization() {

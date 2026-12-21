@@ -20,8 +20,10 @@ mod api;
 mod config;
 mod source;
 
-pub use api::Plan;
+pub use api::{Plan, SearchOptions};
 pub use config::*;
+pub use flags::takes_separate_value;
+pub use search::{Input, Reporter, SearchResult, SearchWorker};
 pub use source::{Output, Selection, Worker};
 
 /// The standalone rg entry point. Only accept upstream flags.
@@ -95,7 +97,14 @@ fn dispatch(
     };
     let quiet = args.quiet();
     let matched = match args.mode() {
-        Mode::Search(_) if !args.matches_possible() => false,
+        // The host validates modification bounds even for a zero-match query.
+        Mode::Search(_)
+            if !args.matches_possible()
+                && args.extra.modified_after.is_none()
+                && args.extra.modified_before.is_none() =>
+        {
+            false
+        }
         Mode::Files | Mode::Search(_) => execute(Plan::from_args(args)?)?,
         Mode::Types => return types(&args),
         Mode::Generate(mode) => return generate(mode),
@@ -118,7 +127,7 @@ fn search(plan: &Plan, mode: SearchMode) -> anyhow::Result<bool> {
     let started_at = std::time::Instant::now();
     let haystack_builder = args.haystack_builder();
     let unsorted = plan
-        .walk_builder()?
+        .walk()?
         .build()
         .filter_map(|result| plan.haystack(&haystack_builder, result));
     let haystacks = args.sort(unsorted);
@@ -181,58 +190,49 @@ fn search_parallel(plan: &Plan, mode: SearchMode) -> anyhow::Result<bool> {
     let searched = AtomicBool::new(false);
 
     let mut searcher = plan.worker(args.printer(mode, bufwtr.buffer()))?;
-    plan.walk_builder()?.build_parallel().run(|| {
-        let bufwtr = &bufwtr;
-        let stats = &stats;
-        let matched = &matched;
-        let searched = &searched;
-        let haystack_builder = &haystack_builder;
-        let mut searcher = searcher.clone();
-
-        Box::new(move |result| {
-            let haystack = match plan.haystack(haystack_builder, result) {
-                Some(haystack) => haystack,
-                None => return WalkState::Continue,
-            };
-            searched.store(true, Ordering::SeqCst);
-            searcher.printer().get_mut().clear();
-            match searcher.search(&haystack, plan.source.as_deref()) {
-                Ok(search_result) => {
-                    if search_result.has_match() {
-                        matched.store(true, Ordering::SeqCst);
-                    }
-                    if let Some(ref locked_stats) = *stats {
-                        let mut stats = locked_stats.lock().unwrap();
-                        *stats += search_result.stats().unwrap();
-                    }
+    plan.visit(&mut searcher, |searcher, result| {
+        let haystack = match plan.haystack(&haystack_builder, result) {
+            Some(haystack) => haystack,
+            None => return WalkState::Continue,
+        };
+        searched.store(true, Ordering::SeqCst);
+        searcher.printer().get_mut().clear();
+        match searcher.search(&haystack, plan.source.as_deref()) {
+            Ok(search_result) => {
+                if search_result.has_match() {
+                    matched.store(true, Ordering::SeqCst);
                 }
-                Err(err) => {
-                    err_message!(
-                        "{}: {}",
-                        messages::stderr_path(haystack.path()).display(),
-                        err
-                    );
+                if let Some(ref locked_stats) = stats {
+                    let mut stats = locked_stats.lock().unwrap();
+                    *stats += search_result.stats().unwrap();
                 }
             }
-            if let Err(err) = bufwtr.print(searcher.printer().get_mut()) {
-                // A broken pipe means graceful termination.
-                if err.kind() == std::io::ErrorKind::BrokenPipe {
-                    return WalkState::Quit;
-                }
-                // Otherwise, we continue on our merry way.
+            Err(err) => {
                 err_message!(
                     "{}: {}",
                     messages::stderr_path(haystack.path()).display(),
                     err
                 );
             }
-            if matched.load(Ordering::SeqCst) && args.quit_after_match() {
-                WalkState::Quit
-            } else {
-                WalkState::Continue
+        }
+        if let Err(err) = bufwtr.print(searcher.printer().get_mut()) {
+            // A broken pipe means graceful termination.
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                return WalkState::Quit;
             }
-        })
-    });
+            // Otherwise, we continue on our merry way.
+            err_message!(
+                "{}: {}",
+                messages::stderr_path(haystack.path()).display(),
+                err
+            );
+        }
+        if matched.load(Ordering::SeqCst) && args.quit_after_match() {
+            WalkState::Quit
+        } else {
+            WalkState::Continue
+        }
+    })?;
     if args.has_implicit_path() && !searched.load(Ordering::SeqCst) {
         eprint_nothing_searched();
     }
@@ -253,7 +253,7 @@ fn files(plan: &Plan) -> anyhow::Result<bool> {
     let args = &plan.args;
     let haystack_builder = args.haystack_builder();
     let unsorted = plan
-        .walk_builder()?
+        .walk()?
         .build()
         .filter_map(|result| plan.haystack(&haystack_builder, result));
     let haystacks = args.sort(unsorted);
@@ -311,7 +311,7 @@ fn files_parallel(plan: &Plan) -> anyhow::Result<bool> {
         }
         Ok(())
     });
-    plan.walk_builder()?.build_parallel().run(|| {
+    plan.walk()?.build_parallel().run(|| {
         let haystack_builder = &haystack_builder;
         let matched = &matched;
         let tx = tx.clone();
@@ -375,11 +375,7 @@ fn generate(mode: crate::flags::GenerateMode) -> anyhow::Result<ExitCode> {
     use crate::flags::GenerateMode;
 
     let output = match mode {
-        GenerateMode::Man => flags::generate_man_page()
-            .replace(".TH RG ", ".TH ZG ")
-            .replace(r"\fBrg\fP", r"\fBzg\fP")
-            .replace("\nrg ", "\nzg ")
-            .replace(" rg ", " zg "),
+        GenerateMode::Man => flags::generate_man_page(),
         GenerateMode::CompleteBash => flags::generate_complete_bash(),
         GenerateMode::CompleteZsh => flags::generate_complete_zsh(),
         GenerateMode::CompleteFish => flags::generate_complete_fish(),

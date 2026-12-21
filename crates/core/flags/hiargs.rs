@@ -38,6 +38,7 @@ use crate::{
 /// level arguments aren't created until parsing has completely finished.
 #[derive(Debug)]
 pub(crate) struct HiArgs {
+    library: bool,
     pub(crate) extra: crate::api::Extensions,
     walk: crate::WalkConfig,
     search: crate::SearchConfig,
@@ -113,7 +114,105 @@ impl HiArgs {
     ///
     /// This process can fail for a variety of reasons. For example, invalid
     /// globs or some kind of environment issue.
-    pub(crate) fn from_low_args(mut low: LowArgs) -> anyhow::Result<HiArgs> {
+    pub(crate) fn from_low_args(low: LowArgs) -> anyhow::Result<HiArgs> {
+        Self::normalize(low, State::new()?, false)
+    }
+
+    pub(crate) fn for_library(
+        root: &Path,
+        patterns: &[String],
+        options: crate::SearchOptions,
+    ) -> anyhow::Result<Self> {
+        let cwd = std::path::absolute(root)?;
+        let mut low = LowArgs {
+            patterns: patterns
+                .iter()
+                .cloned()
+                .map(PatternSource::Regexp)
+                .chain(
+                    options
+                        .pattern_files
+                        .iter()
+                        .map(|p| PatternSource::File(cwd.join(p))),
+                )
+                .collect(),
+            inputs: options
+                .paths
+                .iter()
+                .map(|p| {
+                    InputSource::PositionalArgument(
+                        cwd.join(p).into_os_string(),
+                    )
+                })
+                .collect(),
+            ignore_file: options
+                .ignore_files
+                .iter()
+                .map(|p| cwd.join(p))
+                .collect(),
+            type_changes: options
+                .file_types
+                .into_iter()
+                .map(|name| TypeChange::Select { name })
+                .chain(
+                    options
+                        .excluded_file_types
+                        .into_iter()
+                        .map(|name| TypeChange::Negate { name }),
+                )
+                .collect(),
+            binary: if options.search.ban_nul {
+                BinaryMode::Auto
+            } else {
+                BinaryMode::AsText
+            },
+            encoding: if options.raw {
+                EncodingMode::Disabled
+            } else {
+                EncodingMode::Auto
+            },
+            threads: Some(if options.threads == 0 {
+                default_thread_count()
+            } else {
+                options.threads
+            }),
+            line_number: Some(true),
+            mmap: MmapMode::Never,
+            ..LowArgs::default()
+        };
+        if low.patterns.is_empty() {
+            low.mode = Mode::Files;
+        }
+        if low.inputs.is_empty() {
+            low.inputs.push(InputSource::PositionalArgument(
+                cwd.clone().into_os_string(),
+            ));
+        }
+        let globs = overrides(
+            &cwd,
+            options
+                .globs
+                .iter()
+                .map(|(glob, insensitive)| (glob.as_str(), *insensitive)),
+        )?;
+        let state = State {
+            cwd,
+            literal_dash: true,
+            is_terminal_stdout: false,
+            stdin_consumed: false,
+        };
+        let mut args = Self::normalize(low, state, true)?;
+        args.walk = options.walk;
+        args.search = options.search;
+        args.globs = globs;
+        Ok(args)
+    }
+
+    fn normalize(
+        mut low: LowArgs,
+        mut state: State,
+        library: bool,
+    ) -> anyhow::Result<HiArgs> {
         // Callers should not be trying to convert low-level arguments when
         // a short-circuiting special mode is present.
         assert_eq!(None, low.special, "special mode demands short-circuiting");
@@ -142,7 +241,6 @@ impl HiArgs {
             _ => {}
         }
 
-        let mut state = State::new()?;
         if low.extra.limit.is_some() {
             anyhow::ensure!(
                 matches!(low.mode, Mode::Search(_)),
@@ -182,15 +280,23 @@ impl HiArgs {
             }
         }
 
-        state.literal_dash = low.extra.revision.is_some();
+        state.literal_dash |= low.extra.revision.is_some();
         let patterns = Patterns::from_low_args(&mut state, &mut low)?;
         let paths = Paths::from_low_args(&mut state, &patterns, &mut low)?;
 
         let binary = BinaryDetection::from_low_args(&state, &low);
         let colors = take_color_specs(&mut state, &mut low);
-        let hyperlink_config = take_hyperlink_config(&mut state, &mut low)?;
+        let hyperlink_config = if library {
+            grep::printer::HyperlinkConfig::default()
+        } else {
+            take_hyperlink_config(&mut state, &mut low)?
+        };
         let stats = stats(&low);
-        let types = types(&low)?;
+        let types = if library && low.type_changes.is_empty() {
+            ignore::types::Types::empty()
+        } else {
+            types(&low)?
+        };
         let globs = globs(&state, &low)?;
         let pre_globs = preprocessor_globs(&state, &low)?;
 
@@ -308,6 +414,7 @@ impl HiArgs {
         };
 
         Ok(HiArgs {
+            library,
             extra: low.extra,
             walk: crate::WalkConfig {
                 max_depth: low.max_depth,
@@ -437,6 +544,12 @@ impl HiArgs {
     /// If there was a problem building the matcher (e.g., a syntax error),
     /// then this returns an error.
     pub(crate) fn matcher(&self) -> anyhow::Result<PatternMatcher> {
+        // Preserve the typed regex error for library callers.
+        if self.library {
+            return Ok(PatternMatcher::RustRegex(
+                self.search.matcher(&self.patterns.patterns)?,
+            ));
+        }
         match self.engine {
             EngineChoice::Default => match self.matcher_rust() {
                 Ok(m) => Ok(m),
@@ -720,12 +833,12 @@ impl HiArgs {
     ///
     /// Search results are found using the given matcher and written to the
     /// given printer.
-    pub(crate) fn search_worker<W: termcolor::WriteColor>(
+    pub(crate) fn search_worker<P: crate::Reporter>(
         &self,
         matcher: PatternMatcher,
         searcher: grep::searcher::Searcher,
-        printer: Printer<W>,
-    ) -> anyhow::Result<SearchWorker<W>> {
+        printer: P,
+    ) -> anyhow::Result<SearchWorker<P>> {
         let mut builder = SearchWorkerBuilder::new();
         builder
             .raw_snapshot(self.extra.revision.is_some() && !self.transcodes())
@@ -892,13 +1005,19 @@ impl HiArgs {
     /// choose to explicitly use single threaded traversal since it won't have
     /// the unnecessary overhead of synchronization.
     pub(crate) fn walk_builder(&self) -> anyhow::Result<ignore::WalkBuilder> {
-        let mut builder = ignore::WalkBuilder::new(&self.paths.paths[0]);
-        for path in self.paths.paths.iter().skip(1) {
-            builder.add(path);
-        }
+        let mut builder = ignore::WalkBuilder::from_iter(&self.paths.paths);
+        builder.current_dir(&self.cwd);
         if !self.no_ignore_files {
             for path in self.ignore_file.iter() {
                 if let Some(err) = builder.add_ignore(path) {
+                    if self.library {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "ignore file {} could not be loaded",
+                                path.display()
+                            )
+                        });
+                    }
                     ignore_message!("{}", crate::messages::stderr_error(err));
                 }
             }
@@ -906,10 +1025,9 @@ impl HiArgs {
         self.walk.configure(&mut builder);
         builder
             .threads(self.threads)
-            .skip_stdout(matches!(self.mode, Mode::Search(_)))
+            .skip_stdout(!self.library && matches!(self.mode, Mode::Search(_)))
             .overrides(self.globs.clone())
-            .types(self.types.clone())
-            .current_dir(&self.cwd);
+            .types(self.types.clone());
         // When we want to sort paths lexicographically in ascending order,
         // then we can actually do this during directory traversal itself.
         // Otherwise, sorting is done by collecting all paths, sorting them and
@@ -1383,21 +1501,27 @@ fn globs(
     state: &State,
     low: &LowArgs,
 ) -> anyhow::Result<ignore::overrides::Override> {
-    if low.globs.is_empty() && low.iglobs.is_empty() {
+    overrides(
+        &state.cwd,
+        low.globs
+            .iter()
+            .map(|p| (p.as_str(), low.glob_case_insensitive))
+            .chain(low.iglobs.iter().map(|p| (p.as_str(), true))),
+    )
+}
+
+fn overrides<'a>(
+    root: &Path,
+    rules: impl Iterator<Item = (&'a str, bool)>,
+) -> anyhow::Result<ignore::overrides::Override> {
+    let mut rules = rules.peekable();
+    if rules.peek().is_none() {
         return Ok(ignore::overrides::Override::empty());
     }
-    let mut builder = ignore::overrides::OverrideBuilder::new(&state.cwd);
-    // Make all globs case insensitive with --glob-case-insensitive.
-    if low.glob_case_insensitive {
-        builder.case_insensitive(true).unwrap();
-    }
-    for glob in low.globs.iter() {
+    let mut builder = ignore::overrides::OverrideBuilder::new(root);
+    for (glob, insensitive) in rules {
+        builder.case_insensitive(insensitive)?;
         builder.add(glob)?;
-    }
-    // This only enables case insensitivity for subsequent globs.
-    builder.case_insensitive(true).unwrap();
-    for glob in low.iglobs.iter() {
-        builder.add(&glob)?;
     }
     Ok(builder.build()?)
 }
