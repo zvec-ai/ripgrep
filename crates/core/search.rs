@@ -296,7 +296,8 @@ impl<P: Reporter> SearchWorker<P> {
         let detection = self.config.binary_implicit.clone();
         if self.config.raw_snapshot && detection == BinaryDetection::quit(0) {
             // Git's default binary heuristic examines only the first 8000 bytes.
-            if bytes[..bytes.len().min(8000)].find_byte(0).is_some() {
+            let prefix = self.searcher.search_prefix(bytes);
+            if prefix[..prefix.len().min(8000)].find_byte(0).is_some() {
                 return Ok(SearchResult::default());
             }
             self.searcher.set_binary_detection(BinaryDetection::none());

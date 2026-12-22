@@ -702,20 +702,15 @@ impl Searcher {
         S: Sink,
     {
         if let Some(mmap) = self.config.mmap.open(file, path) {
-            let slice = if let Some(max_bytes) = self.config.max_bytes {
-                let max_bytes_usize =
-                    usize::try_from(max_bytes).unwrap_or(usize::MAX);
-                let max = cmp::min(max_bytes_usize, mmap.len());
+            let slice = self.search_prefix(&mmap);
+            if let Some(max_bytes) = self.config.max_bytes {
                 log::trace!(
                     "{:?}: only analyzing the first {} bytes (maximum: {})",
                     path,
-                    max,
+                    slice.len(),
                     max_bytes,
                 );
-                &mmap[..max]
-            } else {
-                &mmap
-            };
+            }
             log::trace!("{:?}: searching via memory map", path);
             return self.search_slice(matcher, slice, write_to);
         }
@@ -818,6 +813,15 @@ impl Searcher {
         }
     }
 
+    /// Return the prefix permitted by the byte limit. Callers inspecting
+    /// input before searching (e.g., for binary detection) must use it too.
+    #[inline]
+    pub fn search_prefix<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
+        let Some(max) = self.config.max_bytes else { return bytes };
+        let max = usize::try_from(max).unwrap_or(usize::MAX);
+        &bytes[..bytes.len().min(max)]
+    }
+
     /// Execute a search over the given slice and write the results to the
     /// given sink.
     pub fn search_slice<M, S>(
@@ -853,6 +857,7 @@ impl Searcher {
         S: Sink,
     {
         self.check_config(&matcher).map_err(S::Error::error_config)?;
+        let slice = self.search_prefix(slice);
         if self.multi_line_with_matcher(&matcher) {
             log::trace!("slice reader: searching via multiline strategy");
             MultiLine::new(self, matcher, slice, write_to).run()
@@ -1148,6 +1153,32 @@ mod tests {
         let mut searcher = Searcher::new();
         let res = searcher.search_slice(matcher, &[], sink);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn max_bytes_limits_raw_and_decoded_slices() {
+        let input = b"needle tail\nneedle\n";
+        for limit in [0, 5, 6, 12, u64::MAX] {
+            let mut searcher =
+                SearcherBuilder::new().max_bytes(Some(limit)).build();
+            let matcher = RegexMatcher::new("needle");
+            let mut expected = KitchenSink::new();
+            searcher
+                .search_reader(&matcher, &input[..], &mut expected)
+                .unwrap();
+            let mut raw = KitchenSink::new();
+            searcher.search_slice(&matcher, input, &mut raw).unwrap();
+            let mut decoded = KitchenSink::new();
+            searcher
+                .search_decoded_slice(&matcher, input, &mut decoded)
+                .unwrap();
+            assert_eq!(raw.as_bytes(), expected.as_bytes(), "limit {limit}");
+            assert_eq!(
+                decoded.as_bytes(),
+                expected.as_bytes(),
+                "limit {limit}"
+            );
+        }
     }
 
     #[test]

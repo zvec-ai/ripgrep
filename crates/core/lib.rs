@@ -97,9 +97,10 @@ fn dispatch(
     };
     let quiet = args.quiet();
     let matched = match args.mode() {
-        // The host validates modification bounds even for a zero-match query.
+        // Let the host validate revisions and time bounds even without matches.
         Mode::Search(_)
             if !args.matches_possible()
+                && args.extra.revision.is_none()
                 && args.extra.modified_after.is_none()
                 && args.extra.modified_before.is_none() =>
         {
