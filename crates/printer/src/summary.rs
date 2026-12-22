@@ -516,15 +516,6 @@ impl<'p, 's, M: Matcher, W: WriteColor> SummarySink<'p, 's, M, W> {
         }
     }
 
-    /// Return the count of selected results for the most recent search.
-    /// Path and quiet modes select files, including those without a match.
-    pub fn match_count(&self) -> u64 {
-        match self.summary.config.kind {
-            SummaryKind::Count | SummaryKind::CountMatches => self.match_count,
-            _ => u64::from(self.has_match()),
-        }
-    }
-
     /// If binary data was found in the previous search, this returns the
     /// offset at which the binary data was first detected.
     ///
@@ -1080,27 +1071,6 @@ and exhibited clearly, with a label attached.
 
         let got = printer_contents(&mut printer);
         assert_eq_printed!("", got);
-    }
-
-    #[test]
-    fn path_counts_follow_file_selection() {
-        let matcher = RegexMatcher::new("Watson").unwrap();
-        for (kind, selected) in [
-            (SummaryKind::PathWithMatch, [1, 0]),
-            (SummaryKind::PathWithoutMatch, [0, 1]),
-            (SummaryKind::Count, [2, 0]),
-        ] {
-            let mut printer = SummaryBuilder::new()
-                .kind(kind)
-                .stats(true)
-                .build_no_color(vec![]);
-            let mut sink = printer.sink_with_path(&matcher, "sherlock");
-            let mut searcher = SearcherBuilder::new().build();
-            searcher.search_reader(&matcher, SHERLOCK, &mut sink).unwrap();
-            assert_eq!(sink.match_count(), selected[0]);
-            searcher.search_slice(&matcher, b"no hits", &mut sink).unwrap();
-            assert_eq!(sink.match_count(), selected[1]);
-        }
     }
 
     #[test]

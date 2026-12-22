@@ -44,7 +44,6 @@ impl Selection<'_> {
 pub struct Output {
     result: SearchResult,
     buffer: Option<Buffer>,
-    exhausted: bool,
 }
 
 /// Clone once per worker, then reuse the compiled matcher and printer.
@@ -70,7 +69,7 @@ impl Worker {
         }
         let buffer = (!buf.is_empty())
             .then(|| std::mem::replace(buf, self.empty.clone()));
-        Ok(Some(Output { result, buffer, exhausted: self.inner.exhausted() }))
+        Ok(Some(Output { result, buffer }))
     }
 }
 
@@ -132,7 +131,7 @@ impl Plan {
             if let Some(buffer) = output.buffer {
                 writer.print(&buffer)?;
             }
-            Ok(if output.exhausted || (matched && args.quit_after_match()) {
+            Ok(if matched && args.quit_after_match() {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())

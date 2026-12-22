@@ -20,17 +20,13 @@ use anyhow::Result;
 #[derive(Debug, Default)]
 pub(crate) struct Extensions {
     pub(crate) revision: Option<String>,
-    pub(crate) limit: Option<u64>,
     pub(crate) modified_after: Option<String>,
     pub(crate) modified_before: Option<String>,
 }
 
 impl Extensions {
     pub(crate) fn recognizes(name: &str) -> bool {
-        matches!(
-            name,
-            "rev" | "limit" | "modified-after" | "modified-before" | "mode"
-        )
+        matches!(name, "rev" | "modified-after" | "modified-before" | "mode")
     }
 
     pub(crate) fn set(&mut self, name: &str, value: OsString) -> Result<()> {
@@ -48,11 +44,6 @@ impl Extensions {
                     "--rev may only be given once"
                 );
                 self.revision = Some(value);
-            }
-            "limit" => {
-                let n = value.parse::<u64>().unwrap_or(0);
-                anyhow::ensure!(n > 0, "--limit requires a positive integer");
-                self.limit = Some(n);
             }
             "modified-after" => self.modified_after = Some(value),
             "modified-before" => self.modified_before = Some(value),

@@ -554,13 +554,13 @@ mod embedded_tests {
         let mut args = LowArgs::default();
         parser
             .parse(
-                ["-e", "--rev", "--limit=2", "--", "--rev", "HEAD"],
+                ["-e", "--rev", "--modified-before=2", "--", "--rev", "HEAD"],
                 &mut args,
                 true,
             )
             .unwrap();
         assert_eq!(None, args.extra.revision);
-        assert_eq!(Some(2), args.extra.limit);
+        assert_eq!(Some("2"), args.extra.modified_before.as_deref());
         assert_eq!(2, args.inputs.len());
         assert_eq!(1, args.patterns.len());
     }
@@ -574,9 +574,7 @@ mod embedded_tests {
             .unwrap();
         assert_eq!(Some("HEAD"), args.extra.revision.as_deref());
         assert_eq!(Some("0"), args.extra.modified_after.as_deref());
-        for invalid in
-            ["--rev=main", "--limit=0", "--mode=unknown", "--modified-before"]
-        {
+        for invalid in ["--rev=main", "--mode=unknown", "--modified-before"] {
             assert!(parser.parse([invalid], &mut args, true).is_err());
         }
     }

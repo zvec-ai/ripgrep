@@ -72,7 +72,6 @@ impl SearchWorkerBuilder {
         matcher: PatternMatcher,
         searcher: grep::searcher::Searcher,
         printer: P,
-        remaining: Option<u64>,
     ) -> SearchWorker<P> {
         let config = self.config.clone();
         let command_builder = self.command_builder.clone();
@@ -84,7 +83,6 @@ impl SearchWorkerBuilder {
         });
         SearchWorker {
             config,
-            remaining,
             command_builder,
             decomp_builder,
             matcher,
@@ -179,14 +177,13 @@ impl SearchWorkerBuilder {
 #[derive(Clone, Debug, Default)]
 pub struct SearchResult {
     has_match: bool,
-    match_count: u64,
     stats: Option<grep::printer::Stats>,
 }
 
 impl SearchResult {
     /// Report whether a custom sink selected anything in this input.
     pub fn from_match(has_match: bool) -> Self {
-        Self { has_match, match_count: u64::from(has_match), stats: None }
+        Self { has_match, stats: None }
     }
 
     /// Whether the search found a match or not.
@@ -243,7 +240,6 @@ impl<W: WriteColor> Printer<W> {
 /// multiple threads, it is better to create a new worker for each thread.
 #[derive(Clone, Debug)]
 pub struct SearchWorker<P> {
-    remaining: Option<u64>,
     config: Config,
     command_builder: grep::cli::CommandReaderBuilder,
     /// This is `None` when `search_zip` is not enabled, since in this case it
@@ -319,10 +315,6 @@ impl<P: Reporter> SearchWorker<P> {
         self.searcher
             .set_binary_detection(self.config.binary_implicit.clone());
         self.execute(path, Input::Reader(rdr))
-    }
-
-    pub(crate) fn exhausted(&self) -> bool {
-        self.remaining == Some(0)
     }
 
     /// Return a mutable reference to the underlying printer.
@@ -442,22 +434,11 @@ impl<P: Reporter> SearchWorker<P> {
     ) -> io::Result<SearchResult> {
         use self::PatternMatcher::*;
         let (searcher, printer) = (&mut self.searcher, &mut self.printer);
-        // --limit is a global budget on the single worker, while -m applies
-        // independently to each file. Neither changes the normal rg path.
-        if let Some(n) = self.remaining {
-            searcher.set_max_matches(Some(
-                searcher.max_matches().map_or(n, |m| m.min(n)),
-            ));
-        }
-        let result = match &self.matcher {
+        match &self.matcher {
             RustRegex(m) => printer.report(path, m, searcher, input),
             #[cfg(feature = "pcre2")]
             PCRE2(m) => printer.report(path, m, searcher, input),
-        }?;
-        if let Some(ref mut remaining) = self.remaining {
-            *remaining = remaining.saturating_sub(result.match_count);
         }
-        Ok(result)
     }
 }
 
@@ -517,7 +498,6 @@ impl<W: WriteColor> Reporter for Printer<W> {
                 input.search(searcher, matcher, &mut sink)?;
                 Ok(SearchResult {
                     has_match: sink.has_match(),
-                    match_count: sink.match_count(),
                     stats: $stats(sink.stats()).cloned(),
                 })
             }};

@@ -157,7 +157,7 @@ fn search(plan: &Plan, mode: SearchMode) -> anyhow::Result<bool> {
         if let Some(ref mut stats) = stats {
             *stats += search_result.stats().unwrap();
         }
-        if searcher.exhausted() || (matched && args.quit_after_match()) {
+        if matched && args.quit_after_match() {
             break;
         }
     }

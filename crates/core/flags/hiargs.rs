@@ -247,12 +247,6 @@ impl HiArgs {
             _ => {}
         }
 
-        if low.extra.limit.is_some() {
-            anyhow::ensure!(
-                matches!(low.mode, Mode::Search(_)),
-                "--limit requires a search"
-            );
-        }
         if low.extra.revision.is_some() {
             anyhow::ensure!(
                 low.extra.modified_after.is_none()
@@ -322,10 +316,7 @@ impl HiArgs {
         let quit_after_match = stats.is_none() && low.quiet;
         let env_threads =
             if low.threads.is_none() { threads_from_env()? } else { None };
-        let threads = if low.extra.limit.is_some()
-            || low.sort.is_some()
-            || paths.is_one_file
-        {
+        let threads = if low.sort.is_some() || paths.is_one_file {
             1
         } else if let Some(threads) = low.threads {
             log::trace!("using thread count {threads} from CLI");
@@ -853,7 +844,7 @@ impl HiArgs {
             .search_zip(self.search_zip)
             .binary_detection_explicit(self.binary.explicit.clone())
             .binary_detection_implicit(self.binary.implicit.clone());
-        Ok(builder.build(matcher, searcher, printer, self.extra.limit))
+        Ok(builder.build(matcher, searcher, printer))
     }
 
     /// Build a searcher from the command line parameters.
