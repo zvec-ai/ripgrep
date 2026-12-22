@@ -271,14 +271,16 @@ impl JSONBuilder {
 ///   starting offsets. Note that it is possible for this array to be empty,
 ///   for example, when searching reports inverted matches. If the configuration
 ///   specifies a replacement, the resulting replacement text is also present.
+/// * **pages** (optional) - The physical pages containing the submatches, or
+///   the selected lines for inverted matches. Only present when the source
+///   provides a page mapping.
 ///
 /// #### Message: **context**
 ///
 /// This message indicates that a contextual line has been found. A contextual
 /// line is a line that doesn't contain a match, but is generally adjacent to
 /// a line that does contain a match. The precise way in which contextual lines
-/// are reported is determined by the searcher. It has these fields, which are
-/// exactly the same fields found in a [`match`](#message-match):
+/// are reported is determined by the searcher. It has these fields:
 ///
 /// * **path** - An
 ///   [arbitrary data object](#object-arbitrary-data)
@@ -511,6 +513,7 @@ impl<W: io::Write> JSON<W> {
             replacer: Replacer::new(),
             json: self,
             path: None,
+            page_map: None,
             start_time: Instant::now(),
             match_count: 0,
             binary_byte_offset: None,
@@ -537,6 +540,7 @@ impl<W: io::Write> JSON<W> {
             replacer: Replacer::new(),
             json: self,
             path: Some(path.as_ref()),
+            page_map: None,
             start_time: Instant::now(),
             match_count: 0,
             binary_byte_offset: None,
@@ -598,6 +602,7 @@ pub struct JSONSink<'p, 's, M: Matcher, W> {
     replacer: Replacer<M>,
     json: &'s mut JSON<W>,
     path: Option<&'p Path>,
+    page_map: Option<&'p crate::PageMap>,
     start_time: Instant,
     match_count: u64,
     binary_byte_offset: Option<u64>,
@@ -606,6 +611,11 @@ pub struct JSONSink<'p, 's, M: Matcher, W> {
 }
 
 impl<'p, 's, M: Matcher, W: io::Write> JSONSink<'p, 's, M, W> {
+    /// Include physical page numbers in match messages for this input.
+    pub fn set_page_map(&mut self, map: &'p crate::PageMap) {
+        self.page_map = Some(map);
+    }
+
     /// Returns true if and only if this printer received a match in the
     /// previous search.
     ///
@@ -716,7 +726,11 @@ impl<'p, 's, M: Matcher, W: io::Write> JSONSink<'p, 's, M, W> {
     }
 
     /// Write one match message per group of lines connected by a submatch.
-    fn write_match_messages(&mut self, mat: &SinkMatch<'_>) -> io::Result<()> {
+    fn write_match_messages(
+        &mut self,
+        searcher: &Searcher,
+        mat: &SinkMatch<'_>,
+    ) -> io::Result<()> {
         let mut submatches = SubMatches::new(
             mat.bytes(),
             &self.json.matches,
@@ -743,12 +757,21 @@ impl<'p, 's, M: Matcher, W: io::Write> JSONSink<'p, 's, M, W> {
                 m.start -= start;
                 m.end -= start;
             }
+            let lines = &mat.bytes()[start..end];
+            let absolute_offset = mat.absolute_byte_offset() + start as u64;
+            let pages = self.page_map.map(|map| {
+                let mut span = Match::new(0, lines.len());
+                crate::util::trim_line_terminator(searcher, lines, &mut span);
+                let ranges = current.iter().map(|m| m.start..m.end);
+                map.pages(absolute_offset, ranges, span.len())
+            });
             let msg = jsont::Message::Match(jsont::Match {
                 path: self.path,
-                lines: &mat.bytes()[start..end],
+                lines,
                 line_number,
-                absolute_offset: mat.absolute_byte_offset() + start as u64,
+                absolute_offset,
                 submatches: current,
+                pages: pages.as_deref().unwrap_or_default(),
             });
             self.json.write_message(&msg)?;
             remaining = rest;
@@ -780,7 +803,7 @@ impl<'p, 's, M: Matcher, W: io::Write> Sink for JSONSink<'p, 's, M, W> {
         self.stats.add_matches(self.json.matches.len() as u64);
         self.stats.add_matched_lines(mat.lines().count() as u64);
 
-        self.write_match_messages(mat)?;
+        self.write_match_messages(searcher, mat)?;
         Ok(true)
     }
 
@@ -957,6 +980,33 @@ and exhibited clearly, with a label attached.
 
     fn printer_contents(printer: &mut JSON<Vec<u8>>) -> String {
         String::from_utf8(printer.get_mut().to_owned()).unwrap()
+    }
+
+    #[test]
+    fn pages_only_on_mapped_matches() {
+        let matcher = RegexMatcher::new("hit").unwrap();
+        let mut printer = JSON::new(vec![]);
+        let mut searcher = SearcherBuilder::new().before_context(1).build();
+        let mut map = crate::PageMap::default();
+        map.push(0..8, 1);
+        map.push(8..10, 2);
+        map.push(10..11, 3);
+
+        let mut sink = printer.sink_with_path(&matcher, "doc");
+        sink.set_page_map(&map);
+        searcher.search_slice(&matcher, b"ctx\npre hit\n", sink).unwrap();
+        searcher
+            .search_slice(&matcher, b"hit\n", printer.sink(&matcher))
+            .unwrap();
+
+        let got = printer_contents(&mut printer);
+        let messages: Vec<serde_json::Value> = got
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(messages[2]["type"], "match");
+        assert_eq!(messages[2]["data"]["pages"], serde_json::json!([2, 3]));
+        assert_eq!(got.matches(r#""pages""#).count(), 1);
     }
 
     #[test]

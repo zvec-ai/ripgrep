@@ -539,6 +539,7 @@ impl<W: WriteColor> Standard<W> {
             binary_byte_offset: None,
             stats,
             needs_match_granularity,
+            page_map: None,
         }
     }
 
@@ -576,6 +577,7 @@ impl<W: WriteColor> Standard<W> {
             binary_byte_offset: None,
             stats,
             needs_match_granularity,
+            page_map: None,
         }
     }
 
@@ -656,9 +658,19 @@ pub struct StandardSink<'p, 's, M: Matcher, W> {
     binary_byte_offset: Option<u64>,
     stats: Option<Stats>,
     needs_match_granularity: bool,
+    page_map: Option<&'p crate::PageMap>,
 }
 
 impl<'p, 's, M: Matcher, W: WriteColor> StandardSink<'p, 's, M, W> {
+    /// Label matching lines with physical pages for this input. Preserve the
+    /// exact output of match-only and editor-oriented formats.
+    pub fn set_page_map(&mut self, map: &'p crate::PageMap) {
+        let config = &self.standard.config;
+        if !config.only_matching && !config.per_match {
+            self.page_map = Some(map);
+        }
+    }
+
     /// Returns true if and only if this printer received a match in the
     /// previous search.
     ///
@@ -711,7 +723,9 @@ impl<'p, 's, M: Matcher, W: WriteColor> StandardSink<'p, 's, M, W> {
         range: std::ops::Range<usize>,
     ) -> io::Result<()> {
         self.standard.matches.clear();
-        if !self.needs_match_granularity {
+        if !self.needs_match_granularity
+            && (self.page_map.is_none() || searcher.passthru())
+        {
             return Ok(());
         }
         // If printing requires knowing the location of each individual match,
@@ -966,6 +980,7 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
             self.sunk.line_number(),
             None,
         )?;
+        self.write_pages(Match::new(0, self.sunk.bytes().len()))?;
         self.write_line(self.sunk.bytes())
     }
 
@@ -991,6 +1006,10 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
                 self.sunk.line_number().map(|n| n + i as u64),
                 None,
             )?;
+            let start = (absolute_byte_offset
+                - self.sunk.absolute_byte_offset())
+                as usize;
+            self.write_pages(Match::new(start, start + line.len()))?;
             absolute_byte_offset += line.len() as u64;
 
             self.write_line(line)?;
@@ -1030,6 +1049,7 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
                 self.sunk.line_number(),
                 Some(self.sunk.matches()[0].start() as u64 + 1),
             )?;
+            self.write_pages(Match::new(0, self.sunk.bytes().len()))?;
             self.write_colored_line(self.sunk.matches(), self.sunk.bytes())?;
         }
         Ok(())
@@ -1059,6 +1079,7 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
                 Some(matches[0].start() as u64 + 1),
             )?;
             count += 1;
+            self.write_pages(line)?;
             self.trim_ascii_prefix(bytes, &mut line);
             if self.exceeds_max_columns(&bytes[line]) {
                 self.write_exceeded_line(bytes, line, matches, &mut midx)?;
@@ -1195,6 +1216,53 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
         prelude.write_column_number(column)?;
         prelude.write_byte_offset(absolute_byte_offset)?;
         prelude.end()
+    }
+
+    fn write_pages(&self, mut line: Match) -> io::Result<()> {
+        let Some(map) = self.sink.page_map else { return Ok(()) };
+        if self.is_context() || self.searcher.passthru() {
+            return Ok(());
+        }
+        // A multiline search may group independent hits. Select by displayed
+        // position, but look up the original offsets even after replacement.
+        let hits = self.sunk.matches();
+        let first = hits.partition_point(|m| {
+            m.end() <= line.start() && m.start() < line.start()
+        });
+        let last = if line.end() == self.sunk.bytes().len() {
+            hits.len()
+        } else {
+            hits.partition_point(|m| m.start() < line.end())
+        };
+        let offset = self.sunk.absolute_byte_offset();
+        let pages = if first == last {
+            self.trim_line_terminator(self.sunk.bytes(), &mut line);
+            map.pages(offset + line.start() as u64, [], line.len())
+        } else {
+            let ranges = self
+                .sunk
+                .original_matches()
+                .iter()
+                .skip(first)
+                .take(last - first)
+                .map(|m| {
+                    if self.config().replacement.is_some() {
+                        m.start()..m.end()
+                    } else {
+                        m.start().max(line.start())..m.end().min(line.end())
+                    }
+                });
+            map.pages(offset, ranges, 0)
+        };
+        if let Some((first, rest)) = pages.split_first() {
+            let mut wtr = self.wtr().borrow_mut();
+            write!(wtr, "[pages: {first}")?;
+            for page in rest {
+                write!(wtr, ",{page}")?;
+            }
+            wtr.write_all(b"] ")?;
+        }
+        Ok(())
     }
 
     #[inline(always)]
@@ -1787,6 +1855,50 @@ and exhibited clearly, with a label attached.\
 
     fn printer_contents_ansi(printer: &mut Standard<Ansi<Vec<u8>>>) -> String {
         String::from_utf8(printer.get_mut().get_ref().to_owned()).unwrap()
+    }
+
+    #[test]
+    fn multiline_page_labels_follow_each_printed_line() {
+        let matcher = RegexMatcher::new(r"one\ntwo").unwrap();
+        let mut map = crate::PageMap::default();
+        map.push(0..3, 1);
+        map.push(4..7, 2);
+        let mut printer = StandardBuilder::new().build(NoColor::new(vec![]));
+        let mut sink = printer.sink(&matcher);
+        sink.set_page_map(&map);
+        SearcherBuilder::new()
+            .line_number(false)
+            .multi_line(true)
+            .build()
+            .search_slice(&matcher, b"one\ntwo\n", sink)
+            .unwrap();
+        assert_eq!(
+            printer_contents(&mut printer),
+            "[pages: 1] one\n[pages: 2] two\n"
+        );
+    }
+
+    #[test]
+    fn page_labels_use_source_offsets_and_skip_context() {
+        let matcher = RegexMatcher::new("hit").unwrap();
+        let mut map = crate::PageMap::default();
+        map.push(0..8, 1);
+        map.push(8..11, 2);
+        let mut printer = StandardBuilder::new()
+            .replacement(Some(b"a much longer replacement".to_vec()))
+            .build(NoColor::new(vec![]));
+        let mut sink = printer.sink(&matcher);
+        sink.set_page_map(&map);
+        SearcherBuilder::new()
+            .line_number(true)
+            .before_context(1)
+            .build()
+            .search_slice(&matcher, b"ctx\npre hit\n", sink)
+            .unwrap();
+        assert_eq!(
+            printer_contents(&mut printer),
+            "1-ctx\n2:[pages: 2] pre a much longer replacement\n"
+        );
     }
 
     #[test]

@@ -20,7 +20,7 @@ mod api;
 mod config;
 mod source;
 
-pub use api::{Plan, SearchOptions};
+pub use api::{Plan, SearchOptions, SourceText};
 pub use config::*;
 pub use flags::takes_separate_value;
 pub use search::{Input, Reporter, SearchResult, SearchWorker};

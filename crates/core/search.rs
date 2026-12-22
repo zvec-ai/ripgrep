@@ -275,9 +275,9 @@ impl<P: Reporter> SearchWorker<P> {
         if haystack.is_stdin() {
             self.execute(path, Input::Reader(&mut io::stdin().lock()))
         } else if let Some(read) = source
-            && let Some(bytes) = read(path)?
+            && let Some(source) = read(path)?
         {
-            self.execute(path, Input::Bytes(&bytes))
+            self.execute(path, Input::Source(&source))
         } else if self.should_preprocess(path) {
             self.search_preprocessor(path)
         } else if self.should_decompress(path) {
@@ -466,6 +466,7 @@ pub enum Input<'a> {
     File(&'a Path),
     Reader(&'a mut dyn io::Read),
     Bytes(&'a [u8]),
+    Source(&'a crate::SourceText),
 }
 
 impl Input<'_> {
@@ -481,6 +482,9 @@ impl Input<'_> {
             Self::File(path) => searcher.search_path(matcher, path, sink),
             Self::Reader(rdr) => searcher.search_reader(matcher, rdr, sink),
             Self::Bytes(bytes) => searcher.search_slice(matcher, bytes, sink),
+            Self::Source(source) => {
+                searcher.search_decoded_slice(matcher, &source.bytes, sink)
+            }
         }
     }
 }
@@ -505,8 +509,11 @@ impl<W: WriteColor> Reporter for Printer<W> {
         input: Input<'_>,
     ) -> io::Result<SearchResult> {
         macro_rules! search {
-            ($printer:expr, $stats:expr) => {{
+            ($printer:expr, $stats:expr $(, $set_map:ident)?) => {{
                 let mut sink = $printer.sink_with_path(matcher, path);
+                $(if let Input::Source(source) = &input {
+                    sink.$set_map(&source.pages);
+                })?
                 input.search(searcher, matcher, &mut sink)?;
                 Ok(SearchResult {
                     has_match: sink.has_match(),
@@ -516,9 +523,11 @@ impl<W: WriteColor> Reporter for Printer<W> {
             }};
         }
         match self {
-            Printer::Standard(p) => search!(p, std::convert::identity),
+            Printer::Standard(p) => {
+                search!(p, std::convert::identity, set_page_map)
+            }
             Printer::Summary(p) => search!(p, std::convert::identity),
-            Printer::JSON(p) => search!(p, Some),
+            Printer::JSON(p) => search!(p, Some, set_page_map),
         }
     }
 }

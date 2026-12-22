@@ -66,9 +66,18 @@ impl Extensions {
     }
 }
 
+/// Decoded text supplied by an embedding application for a single file.
+#[derive(Debug, Default)]
+pub struct SourceText {
+    /// The exact bytes to search.
+    pub bytes: Vec<u8>,
+    /// Physical pages in the decoded text, if available.
+    pub pages: grep::printer::PageMap,
+}
+
 type Filter = dyn Fn(&ignore::DirEntry) -> bool + Send + Sync;
 pub(crate) type Source =
-    dyn Fn(&Path) -> io::Result<Option<Vec<u8>>> + Send + Sync;
+    dyn Fn(&Path) -> io::Result<Option<SourceText>> + Send + Sync;
 
 /// Typed inputs for a library search. Paths and pattern files are resolved
 /// against the supplied root. An empty pattern list with no files lists paths.
@@ -164,7 +173,7 @@ impl Plan {
     /// preprocessing, decompression and transcoding take precedence.
     pub fn set_source(
         &mut self,
-        source: impl Fn(&Path) -> io::Result<Option<Vec<u8>>>
+        source: impl Fn(&Path) -> io::Result<Option<SourceText>>
         + Send
         + Sync
         + 'static,

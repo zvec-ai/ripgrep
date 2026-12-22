@@ -66,6 +66,7 @@ pub use crate::{
         HyperlinkAlias, HyperlinkConfig, HyperlinkEnvironment,
         HyperlinkFormat, HyperlinkFormatError, hyperlink_aliases,
     },
+    pages::PageMap,
     path::{PathPrinter, PathPrinterBuilder},
     standard::{Standard, StandardBuilder, StandardSink},
     stats::Stats,
@@ -97,6 +98,7 @@ mod hyperlink;
 mod json;
 #[cfg(feature = "serde")]
 mod jsont;
+mod pages;
 mod path;
 mod standard;
 mod stats;

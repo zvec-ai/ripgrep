@@ -830,8 +830,6 @@ impl Searcher {
         M: Matcher,
         S: Sink,
     {
-        self.check_config(&matcher).map_err(S::Error::error_config)?;
-
         // We can search the slice directly, unless we need to do transcoding.
         if self.slice_needs_transcoding(slice) {
             log::trace!(
@@ -839,6 +837,22 @@ impl Searcher {
             );
             return self.search_reader(matcher, slice, write_to);
         }
+        self.search_decoded_slice(matcher, slice, write_to)
+    }
+
+    /// Search already decoded text without transcoding or stripping a BOM.
+    /// This keeps byte offsets aligned with the caller's original text.
+    pub fn search_decoded_slice<M, S>(
+        &mut self,
+        matcher: M,
+        slice: &[u8],
+        write_to: S,
+    ) -> Result<(), S::Error>
+    where
+        M: Matcher,
+        S: Sink,
+    {
+        self.check_config(&matcher).map_err(S::Error::error_config)?;
         if self.multi_line_with_matcher(&matcher) {
             log::trace!("slice reader: searching via multiline strategy");
             MultiLine::new(self, matcher, slice, write_to).run()
@@ -1156,5 +1170,18 @@ mod tests {
 
         let sink_output = String::from_utf8(sink.as_bytes().to_vec()).unwrap();
         assert_eq!(sink_output, "1:0:foo\nbyte count:3\n");
+
+        let mut sink = KitchenSink::new();
+        searcher
+            .search_decoded_slice(
+                RegexMatcher::new("foo"),
+                haystack,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(
+            sink.as_bytes(),
+            "1:0:\u{feff}foo\nbyte count:6\n".as_bytes()
+        );
     }
 }

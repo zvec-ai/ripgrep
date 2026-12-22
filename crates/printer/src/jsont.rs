@@ -89,6 +89,7 @@ pub(crate) struct Match<'a> {
     pub(crate) line_number: Option<u64>,
     pub(crate) absolute_offset: u64,
     pub(crate) submatches: &'a [SubMatch<'a>],
+    pub(crate) pages: &'a [u32],
 }
 
 impl<'a> serde::Serialize for Match<'a> {
@@ -98,12 +99,16 @@ impl<'a> serde::Serialize for Match<'a> {
     ) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
 
-        let mut state = s.serialize_struct("Match", 5)?;
+        let fields = if self.pages.is_empty() { 5 } else { 6 };
+        let mut state = s.serialize_struct("Match", fields)?;
         state.serialize_field("path", &self.path.map(Data::from_path))?;
         state.serialize_field("lines", &Data::from_bytes(self.lines))?;
         state.serialize_field("line_number", &self.line_number)?;
         state.serialize_field("absolute_offset", &self.absolute_offset)?;
         state.serialize_field("submatches", &self.submatches)?;
+        if !self.pages.is_empty() {
+            state.serialize_field("pages", self.pages)?;
+        }
         state.end()
     }
 }
