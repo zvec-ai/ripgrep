@@ -6,7 +6,18 @@ print to stderr. We therefore avoid bringing in extra dependencies just for
 this functionality.
 */
 
+use std::path::Path;
+
 use log::Log;
+
+// Cargo supplies absolute source paths when rg is a dependency.
+fn source_path(file: &str) -> &str {
+    Path::new(file)
+        .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+        .ok()
+        .and_then(Path::to_str)
+        .unwrap_or(file)
+}
 
 /// The simplest possible logger that logs to stderr.
 ///
@@ -35,12 +46,16 @@ impl Log for Logger {
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        match (record.file(), record.line()) {
+        let (prefix, target) = match record.target().strip_prefix("ripgrep::")
+        {
+            Some(module) => ("rg::", module),
+            None => ("", record.target()),
+        };
+        match (record.file().map(source_path), record.line()) {
             (Some(file), Some(line)) => {
                 eprintln_locked!(
-                    "{}|{}|{}:{}: {}",
+                    "{}|{prefix}{target}|{}:{}: {}",
                     record.level(),
-                    record.target(),
                     file,
                     line,
                     record.args()
@@ -48,18 +63,16 @@ impl Log for Logger {
             }
             (Some(file), None) => {
                 eprintln_locked!(
-                    "{}|{}|{}: {}",
+                    "{}|{prefix}{target}|{}: {}",
                     record.level(),
-                    record.target(),
                     file,
                     record.args()
                 );
             }
             _ => {
                 eprintln_locked!(
-                    "{}|{}: {}",
+                    "{}|{prefix}{target}: {}",
                     record.level(),
-                    record.target(),
                     record.args()
                 );
             }
@@ -69,4 +82,13 @@ impl Log for Logger {
     fn flush(&self) {
         // We use eprintln_locked! which is flushed on every call.
     }
+}
+
+#[test]
+fn log_paths_are_relative_to_the_ripgrep_checkout() {
+    let file = "crates/core/flags/config.rs";
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+    assert_eq!(source_path(path.to_str().unwrap()), file);
+    assert_eq!(source_path(file), file);
+    assert_eq!(source_path("other/src/lib.rs"), "other/src/lib.rs");
 }

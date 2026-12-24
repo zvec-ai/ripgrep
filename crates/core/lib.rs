@@ -51,7 +51,7 @@ fn run_with(
     embedded: bool,
     execute: impl FnOnce(Plan) -> anyhow::Result<bool>,
 ) -> ExitCode {
-    match dispatch(flags::parse(argv, embedded), execute) {
+    match dispatch(argv, embedded, execute) {
         Ok(code) => code,
         Err(err) => {
             // Look for a broken pipe error. In this case, we generally want
@@ -75,24 +75,19 @@ fn run_with(
     }
 }
 
-/// The main entry point for ripgrep.
-///
-/// The given parse result determines ripgrep's behavior. The parse
-/// result should be the result of parsing CLI arguments in a low level
-/// representation, and then followed by an attempt to convert them into a
-/// higher level representation. The higher level representation has some nicer
-/// abstractions, for example, instead of representing the `-g/--glob` flag
-/// as a `Vec<String>` (as in the low level representation), the globs are
-/// converted into a single matcher.
+/// Parse the command line and dispatch to the selected mode.
 fn dispatch(
-    result: crate::flags::ParseResult<HiArgs>,
+    argv: &[std::ffi::OsString],
+    embedded: bool,
     execute: impl FnOnce(Plan) -> anyhow::Result<bool>,
 ) -> anyhow::Result<ExitCode> {
     use crate::flags::{Mode, ParseResult};
 
-    let args = match result {
+    let args = match flags::parse(argv, embedded) {
         ParseResult::Err(err) => return Err(err),
-        ParseResult::Special(mode) => return special(mode),
+        ParseResult::Special(mode) => {
+            return special(mode, &flags::generate_version_digits(embedded));
+        }
         ParseResult::Ok(args) => args,
     };
     let quiet = args.quiet();
@@ -108,7 +103,9 @@ fn dispatch(
         }
         Mode::Files | Mode::Search(_) => execute(Plan::from_args(args)?)?,
         Mode::Types => return types(&args),
-        Mode::Generate(mode) => return generate(mode),
+        Mode::Generate(mode) => {
+            return generate(mode, &flags::generate_version_digits(embedded));
+        }
     };
     Ok(if matched && (quiet || !messages::errored()) {
         ExitCode::from(0)
@@ -372,11 +369,14 @@ fn types(args: &HiArgs) -> anyhow::Result<ExitCode> {
 /// These modes correspond to generating some kind of ancillary data related
 /// to ripgrep. At present, this includes ripgrep's man page (in roff format)
 /// and supported shell completions.
-fn generate(mode: crate::flags::GenerateMode) -> anyhow::Result<ExitCode> {
+fn generate(
+    mode: crate::flags::GenerateMode,
+    version: &str,
+) -> anyhow::Result<ExitCode> {
     use crate::flags::GenerateMode;
 
     let output = match mode {
-        GenerateMode::Man => flags::generate_man_page(),
+        GenerateMode::Man => flags::generate_man_page(version),
         GenerateMode::CompleteBash => flags::generate_complete_bash(),
         GenerateMode::CompleteZsh => flags::generate_complete_zsh(),
         GenerateMode::CompleteFish => flags::generate_complete_fish(),
@@ -401,15 +401,18 @@ fn generate(mode: crate::flags::GenerateMode) -> anyhow::Result<ExitCode> {
 /// other things) is accessing the current working directory. If that fails,
 /// ripgrep emits an error. We don't want to emit an error if it fails and
 /// the user requested version or help information.
-fn special(mode: crate::flags::SpecialMode) -> anyhow::Result<ExitCode> {
+fn special(
+    mode: crate::flags::SpecialMode,
+    version: &str,
+) -> anyhow::Result<ExitCode> {
     use crate::flags::SpecialMode;
 
     let mut exit = ExitCode::from(0);
     let output = match mode {
-        SpecialMode::HelpShort => flags::generate_help_short(),
-        SpecialMode::HelpLong => flags::generate_help_long(),
-        SpecialMode::VersionShort => flags::generate_version_short(),
-        SpecialMode::VersionLong => flags::generate_version_long(),
+        SpecialMode::HelpShort => flags::generate_help_short(version),
+        SpecialMode::HelpLong => flags::generate_help_long(version),
+        SpecialMode::VersionShort => flags::generate_version_short(version),
+        SpecialMode::VersionLong => flags::generate_version_long(version),
         // --pcre2-version is a little special because it emits an error
         // exit code if this build of ripgrep doesn't support PCRE2.
         SpecialMode::VersionPCRE2 => {

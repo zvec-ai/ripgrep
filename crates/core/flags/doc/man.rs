@@ -4,7 +4,7 @@ Provides routines for generating ripgrep's man page in `roff` format.
 
 use std::{collections::BTreeMap, fmt::Write};
 
-use crate::flags::{Flag, defs::FLAGS, doc::version};
+use crate::flags::{Flag, defs::FLAGS};
 
 const TEMPLATE: &'static str = include_str!("template.rg.1");
 
@@ -24,14 +24,14 @@ macro_rules! writeln {
 
 /// Returns a `roff` formatted string corresponding to ripgrep's entire man
 /// page.
-pub(crate) fn generate() -> String {
+pub(crate) fn generate(version: &str) -> String {
     let mut cats = BTreeMap::new();
     for flag in FLAGS.iter().copied() {
         let cat = cats.entry(flag.doc_category()).or_insert(String::new());
         generate_flag(flag, cat);
     }
 
-    let mut out = TEMPLATE.replace("!!VERSION!!", &version::generate_digits());
+    let mut out = TEMPLATE.replace("!!VERSION!!", version);
     for (cat, value) in cats.iter() {
         let var = format!("!!{name}!!", name = cat.as_str());
         out = out.replace(&var, value);

@@ -8,7 +8,7 @@ is used when the `--help` flag is given.
 
 use std::{collections::BTreeMap, fmt::Write};
 
-use crate::flags::{Category, Flag, defs::FLAGS, doc::version};
+use crate::flags::{Category, Flag, defs::FLAGS};
 
 const TEMPLATE_SHORT: &'static str = include_str!("template.short.help");
 const TEMPLATE_LONG: &'static str = include_str!("template.long.help");
@@ -21,7 +21,7 @@ macro_rules! write {
 }
 
 /// Generate short documentation, i.e., for `-h`.
-pub(crate) fn generate_short() -> String {
+pub(crate) fn generate_short(version: &str) -> String {
     let mut cats: BTreeMap<Category, (Vec<String>, Vec<String>)> =
         BTreeMap::new();
     let (mut maxcol1, mut maxcol2) = (0, 0);
@@ -34,8 +34,7 @@ pub(crate) fn generate_short() -> String {
         columns.0.push(col1);
         columns.1.push(col2);
     }
-    let mut out =
-        TEMPLATE_SHORT.replace("!!VERSION!!", &version::generate_digits());
+    let mut out = TEMPLATE_SHORT.replace("!!VERSION!!", version);
     for (cat, (col1, col2)) in cats.iter() {
         let var = format!("!!{name}!!", name = cat.as_str());
         let val = format_short_columns(col1, col2, maxcol1, maxcol2);
@@ -108,7 +107,7 @@ fn format_short_columns(
 }
 
 /// Generate long documentation, i.e., for `--help`.
-pub(crate) fn generate_long() -> String {
+pub(crate) fn generate_long(version: &str) -> String {
     let mut cats = BTreeMap::new();
     for flag in FLAGS.iter().copied() {
         let mut cat = cats.entry(flag.doc_category()).or_insert(String::new());
@@ -118,8 +117,7 @@ pub(crate) fn generate_long() -> String {
         generate_long_flag(flag, &mut cat);
     }
 
-    let mut out =
-        TEMPLATE_LONG.replace("!!VERSION!!", &version::generate_digits());
+    let mut out = TEMPLATE_LONG.replace("!!VERSION!!", version);
     for (cat, value) in cats.iter() {
         let var = format!("!!{name}!!", name = cat.as_str());
         out = out.replace(&var, value);

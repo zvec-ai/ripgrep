@@ -7,20 +7,18 @@ or something more verbose that includes things like CPU target feature support.
 
 use std::fmt::Write;
 
-/// Generates just the numerical part of the version of ripgrep.
-///
-/// This includes the git revision hash.
-pub(crate) fn generate_digits() -> String {
-    let semver = option_env!("CARGO_PKG_VERSION").unwrap_or("N/A");
-    match option_env!("RIPGREP_BUILD_GIT_HASH") {
-        None => semver.to_string(),
-        Some(hash) => format!("{semver} (rev {hash})"),
+/// Embedded callers report the release version. The checkout revision
+/// identifies the standalone rg build only.
+pub(crate) fn generate_digits(embedded: bool) -> String {
+    let semver = env!("CARGO_PKG_VERSION");
+    match (embedded, option_env!("RIPGREP_BUILD_GIT_HASH")) {
+        (false, Some(hash)) => format!("{semver} (rev {hash})"),
+        _ => semver.to_string(),
     }
 }
 
 /// Generates a short version string of the form `ripgrep x.y.z`.
-pub(crate) fn generate_short() -> String {
-    let digits = generate_digits();
+pub(crate) fn generate_short(digits: &str) -> String {
     format!("ripgrep {digits}")
 }
 
@@ -28,11 +26,11 @@ pub(crate) fn generate_short() -> String {
 ///
 /// This includes not only the version of ripgrep but some other information
 /// about its build. For example, SIMD support and PCRE2 support.
-pub(crate) fn generate_long() -> String {
+pub(crate) fn generate_long(digits: &str) -> String {
     let (compile, runtime) = (compile_cpu_features(), runtime_cpu_features());
 
     let mut out = String::new();
-    writeln!(out, "{}", generate_short()).unwrap();
+    writeln!(out, "{}", generate_short(digits)).unwrap();
     writeln!(out).unwrap();
     writeln!(out, "features:{}", features().join(",")).unwrap();
     if !compile.is_empty() {
@@ -170,4 +168,15 @@ fn features() -> Vec<String> {
 /// Returns `+` when `enabled` is `true` and `-` otherwise.
 fn sign(enabled: bool) -> &'static str {
     if enabled { "+" } else { "-" }
+}
+
+#[test]
+fn embedded_cli_reports_the_release_version() {
+    let release = env!("CARGO_PKG_VERSION");
+    assert_eq!(generate_digits(true), release);
+    let standalone = match option_env!("RIPGREP_BUILD_GIT_HASH") {
+        Some(hash) => format!("{release} (rev {hash})"),
+        None => release.to_string(),
+    };
+    assert_eq!(generate_digits(false), standalone);
 }
